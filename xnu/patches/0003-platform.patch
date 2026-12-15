@@ -1,0 +1,2772 @@
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_spmi.c
+@@ -0,0 +1,263 @@
++/*
++ * Battery-only adaptation of input/veux_keys.c, observer EXT_READL.
++ * PMIC READ ONLY, with one exception: veux_spmi_reboot_reason writes the
++ * restart-reason bytes (PM6125 SID 0 PON SOFT_RB_SPARE 0x88F, and PMK8350 SID 6
++ * SDAM 0x7148) and nothing else.
++ * No interrupt clear, peripheral enable, charger config, or other PMIC writes.
++ * Init is serialized by the single built-in VeuxBattery personality.
++ * Battery APIDs are disjoint from the existing keys' 008/489 APIDs.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <IOKit/IOLocks.h>
++#include "veux_spmi.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define SP_CORE_PA 0x01c40000u
++#define SP_OBS_PA  0x03e00000u
++#define SP_CFG_PA  0x01c0a000u
++#define SP_NO_APID 0xffffu
++
++static vm_offset_t sp_core, sp_obs, sp_cfg;
++static IOLock *sp_lock;
++static unsigned sp_count;
++static bool sp_attempted, sp_ready;
++/* A timed-out command may complete late: never reuse that lane this boot. */
++static bool sp_poisoned[512];
++/* Why the last veux_spmi_read failed: 1 not allowed, 2 no channel, 3 channel off
++ * after a timeout, 4 error status, 5 timeout. */
++int veux_spmi_last_error;
++void veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi);
++
++static uint32_t
++sp_rd(vm_offset_t base, unsigned off)
++{
++	uint32_t value = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return value;
++}
++
++static uint16_t
++sp_find_apid(unsigned ppid)
++{
++	uint16_t found = SP_NO_APID;
++	for (unsigned i = 0; i < sp_count; ++i) {
++		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++		if (!map || ((map >> 8) & 0xfffu) != ppid) {
++			continue;
++		}
++		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
++		if (found == SP_NO_APID || owner == 0) {
++			found = (uint16_t)i;
++		}
++	}
++	return found;
++}
++
++int
++veux_spmi_init(void)
++{
++	if (sp_attempted) {
++		return sp_ready ? 0 : -1;
++	}
++	sp_attempted = true;
++	sp_lock = IOLockAlloc();
++	if (!sp_lock) {
++		return -1;
++	}
++	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
++	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
++	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
++	if (!sp_core || !sp_cfg || !sp_obs) {
++		printf("VEUX BATTERY: SPMI mapping failed\n");
++		return -1;
++	}
++	uint32_t arb_version = sp_rd(sp_core, 0);
++	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
++	if (arb_version < 0x50000000u || arb_version >= 0x70000000u ||
++	    !sp_count || sp_count > 512) {
++		printf("VEUX BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
++		    arb_version, sp_count);
++		return -1;
++	}
++	sp_ready = true;
++	printf("VEUX BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
++	    arb_version, sp_count);
++	return 0;
++}
++
++int
++veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
++{
++	/* Restrict access to the battery blocks; keys retain their own lanes.
++	 * TODO(veux): peripherals 0x10..0x13/0x48 were the predecessor's PM6150L
++	 * charger/battery windows; PM6125 layout unverified. Opt-in only
++	 * (veuxbattery=1) so a wrong whitelist can never run by default. */
++	unsigned peripheral = addr >> 8;
++	/* Read-only windows: battery blocks on SID 0; PM6125 S8, the GPU's GX rail
++	 * (SID 0, 0x29); PMK8350 RTC (SID 6, 0x61). */
++	bool sid0_ok = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
++	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29 || peripheral == 0x08);	/* 0x08: PM6125 PON */
++	bool sid6_ok = sid == 6 && (peripheral == 0x61 || addr == 0x7148);
++	/* PM6125's regulators are on its second SID (the arbiter's channel list): S8 there. */
++	bool sid1_ok = sid == 1 && peripheral == 0x29;
++	if (!sp_ready || !out || addr > 0xffffu || !(sid0_ok || sid1_ok || sid6_ok)) {
++		veux_spmi_last_error = 1;
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		veux_spmi_last_error = apid == SP_NO_APID ? 2 : 3;
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	unsigned off = 0x80u * apid;
++	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(sp_obs + off) = cmd; /* EXT_READL, BC=0 */
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(sp_obs, off + 0x08u);
++		if (status & 1u) {
++			if (status & 0x0eu) {
++				veux_spmi_last_error = 4;
++				IOLockUnlock(sp_lock);
++				return -1;
++			}
++			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
++			IOLockUnlock(sp_lock);
++			return 0;
++		}
++		delay(1);
++	}
++	sp_poisoned[apid] = true;
++	veux_spmi_last_error = 5;
++	printf("VEUX BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
++	    sid, addr, apid);
++	IOLockUnlock(sp_lock);
++	return -1;
++}
++
++/*
++ * The one PMIC write: the restart reason for the bootloader, in the PMK8350's SDAM (scratch memory, no rail or
++ * charger behind it). Vendor DT: pmk8350@0 (SID 6) sdam@7100 restart@48, bits 1-7; Linux's pon reasons:
++ * 0 none, 1 recovery, 2 bootloader. The address is fixed here and only those three values pass. Through the
++ * arbiter's read-write channel (PMIC arb v5: chnls + 0x10000 * APID, EXT_WRITEL), and only when that channel is
++ * ours (owner EE 0); otherwise the write is refused before any store. k61 (11/12/2026): the IMEM restart reason
++ * alone did not take the phone to fastboot.
++ */
++#define SP_CHNLS_PA 0x01e00000u
++
++/*
++ * One restart-reason byte: bits 7-1 = REASON (Linux's pon reasons: 0 none, 1 recovery, 2 bootloader), bit 0 kept.
++ * Only through the arbiter's read-write channel of that peripheral, and only if its owner is EE 0 (ours).
++ */
++static int
++sp_reason_byte(unsigned sid, unsigned addr, unsigned reason, const char *name)
++{
++	uint8_t old = 0;
++	if (veux_spmi_read(sid, addr, &old) != 0) {
++		printf("VEUX SPMI: restart reason: %s read failed (error %d)\n", name, veux_spmi_last_error);
++		return -1;
++	}
++	uint8_t val = (uint8_t)((old & 1u) | (reason << 1));
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
++	unsigned owner = apid == SP_NO_APID ? 7 : (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
++	if (apid == SP_NO_APID || owner != 0) {
++		IOLockUnlock(sp_lock);
++		printf("VEUX SPMI: restart reason: %s channel %u owned by EE %u, not ours: not written (byte %#x)\n",
++		    name, apid, owner, old);
++		return -1;
++	}
++	vm_offset_t ch = ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x1000);
++	if (!ch) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	*(volatile uint32_t *)(ch + 0x10u) = val;			/* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(ch + 0x00u) = (0u << 27) | ((addr & 0xffu) << 4);	/* EXT_WRITEL, one byte */
++	__asm__ volatile("dsb osh" ::: "memory");
++	uint32_t status = 0;
++	for (unsigned i = 0; i < 1000; ++i) {
++		status = sp_rd(ch, 0x08u);
++		if (status & 1u) {
++			break;
++		}
++		delay(1);
++	}
++	IOLockUnlock(sp_lock);
++	uint8_t now = 0xff;
++	(void)veux_spmi_read(sid, addr, &now);
++	printf("VEUX SPMI: restart reason %u: %s was %#x, wrote %#x, status %#x, reads %#x\n",
++	    reason, name, old, val, status, now);
++	return (status & 0x0fu) == 1u && now == val ? 0 : -1;
++}
++
++/*
++ * The PON that Android's qpnp-power-on drives on veux is the PM6125's (vendor DT: qcom,power-on@800 on SID 0, the
++ * one with qcom,system-reset; the PMK8350's pon_hlos/pon_pbs are disabled and nothing names the SDAM restart cell),
++ * so its SOFT_RB_SPARE (0x800 + 0x8f) is where the bootloader looks. k63/k64 wrote only the SDAM byte and came
++ * back to iOS. Both are written; the PM6125 one first.
++ */
++int
++veux_spmi_reboot_reason(unsigned reason)
++{
++	if (reason > 2 || veux_spmi_init() != 0) {
++		return -1;
++	}
++	int a = sp_reason_byte(0, 0x88f, reason, "PM6125 PON SOFT_RB_SPARE 0x88f");
++	int b = sp_reason_byte(6, 0x7148, reason, "PMK8350 SDAM 0x7148");
++	return a == 0 ? 0 : b;
++}
++
++/* At boot: the PM6125 PON's spare byte and why the PMIC last powered on or reset (read only). */
++void veux_spmi_pon_log(void);
++void
++veux_spmi_pon_log(void)
++{
++	if (veux_spmi_init() != 0) {
++		return;
++	}
++	uint8_t v[6] = {0};
++	static const unsigned at[6] = {0x88f, 0x808, 0x809, 0x80a, 0x80b, 0x80c};
++	for (unsigned i = 0; i < 6; i++) {
++		(void)veux_spmi_read(0, at[i], &v[i]);
++	}
++	printf("VEUX SPMI: PM6125 PON: spare 0x88f=%#x, reasons 0x808-0x80c: %#x %#x %#x %#x %#x\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5]);
++}
++
++/* Log which peripherals lo..hi of a PMIC have an arbiter channel, and their owner EE. */
++void
++veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi)
++{
++	if (!sp_ready) {
++		return;
++	}
++	char line[256];
++	unsigned n = 0;
++	line[0] = 0;
++	for (unsigned per = lo; per <= hi; ++per) {
++		for (unsigned i = 0; i < sp_count; ++i) {
++			uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++			if (map && ((map >> 8) & 0xfffu) == ((sid << 8) | per)) {
++				unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
++				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x:%u/ee%u", per, i, owner);
++				if (n >= sizeof(line) - 16) {
++					printf("VEUX SPMI: sid %u:%s\n", sid, line);
++					n = 0;
++					line[0] = 0;
++				}
++			}
++		}
++	}
++	printf("VEUX SPMI: sid %u periph %#x..%#x (per:apid/owner):%s\n", sid, lo, hi, n ? line : " none");
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_spmi.h b/bsd/dev/veux_spmi.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_spmi.h
+@@ -0,0 +1,16 @@
++/* Shared C/C++ interface. Init once, on the VeuxBattery start thread. */
++#ifndef VEUX_BATTERY_SPMI_H
++#define VEUX_BATTERY_SPMI_H
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++int veux_spmi_init(void);
++/* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
++int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* The restart reason for the bootloader (0 none, 1 recovery, 2 bootloader): PMK8350 SDAM 0x7148 only. */
++int veux_spmi_reboot_reason(unsigned reason);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -518,7 +518,9 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		 * Deprecated variables.  We still support these for
+ 		 * backwards compatibility purposes only.
+ 		 */
+-#if XNU_TARGET_OS_OSX && defined(__arm64__)
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX: the macOS config runs the iOS userland, which wants the
++	 * device-tree names (hw.machine iPhone10,3, hw.model D22AP). */
+ 	/* The following two are kludged for backward
+ 	 * compatibility. Use hw.product/hw.target for something
+ 	 * consistent instead. */
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -71,6 +71,52 @@
+ 
+ #include <sys/kdebug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/sysctl.h>
++#include <machine/machine_routines.h>
++/*
++ * VEUX: restart with a reason for the bootloader, from userspace (veuxsh's "reboot fastboot"): sysctl
++ * kern.veuxreboot = 0 (normal), 1 (fastboot) or 2 (recovery), as root, restarts at once. The reason goes where
++ * Android's msm-poweroff puts it, the IMEM restart_reason word (vendor DT: qcom,msm-imem@c125000, restart_reason@65c):
++ * 0x77665501 normal, 0x77665500 bootloader, 0x77665502 recovery; and, as Android, the PM6125 PON spare byte 0x88f (and the PMK8350 SDAM byte 0x7148)
++ * (veux_spmi_reboot_reason: 0 none, 2 bootloader, 1 recovery). k61 (11/12/2026): the IMEM word alone was not enough.
++ */
++extern int veux_spmi_reboot_reason(unsigned reason);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static int
++sysctl_veuxreboot SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int mode = -1;
++	int error = sysctl_handle_int(oidp, &mode, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	static const uint32_t reasons[] = { 0x77665501u, 0x77665500u, 0x77665502u };
++	static const char *const names[] = { "normal", "fastboot", "recovery" };
++	if (mode < 0 || mode > 2) {
++		return EINVAL;
++	}
++	vm_offset_t imem = ml_io_map(0x0c125000u, 0x1000);
++	if (!imem) {
++		return EIO;
++	}
++	static const unsigned pon[] = { 0, 2, 1 };	/* Linux's pon reasons: bootloader 2, recovery 1 */
++	int sdam = veux_spmi_reboot_reason(pon[mode]);
++	*(volatile uint32_t *)(imem + 0x65c) = reasons[mode];
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX REBOOT: %s (restart reason %#x, SDAM %s), asked by %s\n", names[mode],
++	    *(volatile uint32_t *)(imem + 0x65c), sdam == 0 ? "written" : "NOT written",
++	    current_proc() ? proc_best_name(current_proc()) : "?");
++	extern int veux_reboot_warm;
++	veux_reboot_warm = mode != 0;	/* a warm reset keeps the reason (osfmk/arm64/machine_routines.c) */
++	return reboot_kernel(RB_AUTOBOOT, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, veuxreboot, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_veuxreboot, "I", "VEUX: restart, 0 normal, 1 fastboot, 2 recovery");
++#endif
++
+ uint32_t system_inshutdown = 0;
+ uint32_t final_shutdown_stage = 0;
+ 
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -650,7 +650,7 @@
+ 432	AUE_NULL	ALL	{ int audit_session_port(au_asid_t asid, user_addr_t portnamep); }
+ 433	AUE_NULL	ALL	{ int pid_suspend(int pid); }
+ 434	AUE_NULL	ALL	{ int pid_resume(int pid); }
+-#if CONFIG_EMBEDDED
++#if CONFIG_EMBEDDED || defined(ARM64_BOARD_CONFIG_VEUX)
+ 435	AUE_NULL	ALL	{ int pid_hibernate(int pid); }
+ #else
+ 435     AUE_NULL        ALL     { int nosys(void); }
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1755,7 +1755,12 @@ out:
+ 	return error;
+ }
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX || defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX runs the iOS userland on the macOS config: SpringBoard calls
++ * pid_hibernate when an app leaves the foreground, and nosys (SIGSYS)
++ * killed it. Without CONFIG_FREEZE this returns 0, as on iOS.
++ */
+ /*
+  * Freeze the specified process (provided in args->pid), or find and freeze a PID.
+  * When a process is specified, this call is blocking, otherwise we wake up the
+@@ -1817,7 +1822,7 @@ out:
+ 	*ret = error;
+ 	return error;
+ }
+-#endif /* !XNU_TARGET_OS_OSX */
++#endif /* !XNU_TARGET_OS_OSX || VEUX */
+ 
+ #if SOCKETS
+ int
+diff --git a/iokit/Kernel/arm/VeuxCPU.cpp b/iokit/Kernel/arm/VeuxCPU.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxCPU.cpp
+@@ -0,0 +1,271 @@
++/*
++ * A55 SMP bring-up for veux using XNU's legacy IOCPU interface and PSCI.
++ * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
++ * CPU_OFF, suspend and the A78 cores still require separate platform work.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(VEUX)
++#include <IOKit/IOCPU.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++#include <arm64/proc_reg.h>
++#include <machine/atomic.h>
++#include <kern/clock.h>
++#include <kern/processor.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++
++extern "C" void veux_secondary_entry(void);
++extern "C" boolean_t veux_cpu_signal_is_enabled(unsigned int cpu);
++
++class VeuxCPU;
++static VeuxCPU *veux_cpus[MAX_CPUS];
++static uint32_t veux_cpus_registered;
++
++/* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
++static int32_t
++veux_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000003ULL;
++	register uint64_t x1 __asm__("x1") = target;
++	register uint64_t x2 __asm__("x2") = entry;
++	register uint64_t x3 __asm__("x3") = context;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++class VeuxCPU : public IOCPU {
++	OSDeclareDefaultStructors(VeuxCPU);
++	const OSSymbol *cpuName = NULL;
++	uint32_t initialized = 0; /* release/acquire publication after initCPU sends SGI */
++
++public:
++	static void startAll(void *arg, wait_result_t result);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void haltCPU(void) APPLE_KEXT_OVERRIDE;
++	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
++	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(VeuxCPU, IOCPU);
++
++bool
++VeuxCPU::start(IOService *provider)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++
++	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
++	    logical->unsigned32BitValue() >= topology->num_cpus) {
++		return false;
++	}
++	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
++	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++		return false;
++	}
++	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A78 */
++	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
++	    topology->num_cpus > VEUX_SMP_MAX_CPUS) {
++		panic("VEUX CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
++		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
++	}
++	if (!IOCPU::start(provider)) {
++		return false;
++	}
++	cpuName = OSSymbol::withCStringNoCopy("Kryo 660");
++	if (cpuName == NULL) {
++		return false;
++	}
++	setCPUNumber(cpu->cpu_id);
++
++	ml_processor_info_t info = {};
++	info.cpu_id = reinterpret_cast<cpu_id_t>(this);
++	info.phys_id = cpu->phys_id;
++	info.log_id = cpu->cpu_id;
++	info.cluster_id = cpu->cluster_id;
++	info.cluster_type = cpu->cluster_type;
++	info.l2_cache_id = cpu->l2_cache_id;
++	info.l2_cache_size = cpu->l2_cache_size;
++	info.l3_cache_id = cpu->l3_cache_id;
++	info.l3_cache_size = cpu->l3_cache_size;
++	perfmon_interrupt_handler_func pmi_handler = NULL;
++	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
++	if (result != KERN_SUCCESS) {
++		panic("VEUX CPU: ml_processor_register failed: %d", result);
++	}
++	if (pmi_handler != NULL) {
++		panic("VEUX CPU: PMI routing is not implemented");
++	}
++
++	registerService();
++	__atomic_store_n(&veux_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&veux_cpus_registered, 1, __ATOMIC_ACQ_REL);
++	if (cpu == topology->boot_cpu) {
++		thread_t thread;
++		result = kernel_thread_start(&VeuxCPU::startAll, NULL, &thread);
++		if (result != KERN_SUCCESS) {
++			panic("VEUX CPU: cannot create startup thread: %d", result);
++		}
++		thread_deallocate(thread);
++	}
++	return true;
++}
++
++/* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
++void
++VeuxCPU::startAll(void *arg __unused, wait_result_t result __unused)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	uint32_t requested = 1;
++	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
++	IOLog("VEUX CPU: requested=%u selected=%u (limit=%u)\n",
++	    requested, topology->num_cpus, VEUX_SMP_MAX_CPUS);
++
++	uint64_t deadline;
++	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
++	while (__atomic_load_n(&veux_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
++		if (mach_absolute_time() > deadline) {
++			for (unsigned int i = 0; i < topology->num_cpus; i++) {
++				if (__atomic_load_n(&veux_cpus[i], __ATOMIC_ACQUIRE) == NULL) {
++					IOLog("VEUX CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
++				}
++			}
++			panic("VEUX CPU: CPU registration timeout");
++		}
++		IOSleep(1);
++	}
++	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
++	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
++		panic("VEUX CPU: expected boot MPIDR 0 and logical CPU 0");
++	}
++	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		VeuxCPU *cpu = __atomic_load_n(&veux_cpus[i], __ATOMIC_ACQUIRE);
++		kern_return_t kr = processor_start(cpu->machProcessor);
++		if (kr != KERN_SUCCESS) {
++			panic("VEUX CPU: cpu=%u processor_start failed: %d", i, kr);
++		}
++		/* processor_start() is asynchronous for secondaries in this XNU. */
++		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
++		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
++		    !veux_cpu_signal_is_enabled(i)) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("VEUX CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
++				    i, topology->cpus[i].phys_id);
++				panic("VEUX CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++			}
++			IOSleep(1);
++		}
++		IOLog("VEUX CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
++		    i, topology->cpus[i].phys_id);
++	}
++	/* Publish exactly once, after every selected CPU has completed initCPU(). */
++	ml_cpu_init_completed();
++	__atomic_load_n(&veux_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
++	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
++	ml_set_max_cpus(topology->max_cpu_id + 1);
++	IOLog("VEUX CPU: %u/%u CPUs initialized, SGI1 verified\n",
++	    topology->num_cpus, topology->num_cpus);
++	thread_terminate(current_thread());
++}
++
++void
++VeuxCPU::free(void)
++{
++	OSSafeReleaseNULL(cpuName);
++	IOCPU::free();
++}
++
++void
++VeuxCPU::initCPU(bool boot)
++{
++	if (!boot) {
++		panic("VEUX CPU: cpu=%u resume is not implemented", getCPUNumber());
++	}
++	assert(cpu_number() == (int)getCPUNumber());
++
++	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++
++	/* Secondary startup runs at splsched: queue the self-IPI and return.
++	 * startAll waits for its delivery after the startup thread unmasks IRQs.
++	 * Waiting here with DAIF.I set would deadlock every secondary. */
++	signalCPU(this);
++	setCPUState(kIOCPUStateRunning);
++	kprintf("VEUX CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
++	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
++	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
++	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
++}
++
++void
++VeuxCPU::signalCPU(IOCPU *target)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	unsigned int logical = target->getCPUNumber();
++	if (logical >= topology->num_cpus) {
++		panic("VEUX CPU: invalid SGI target %u", logical);
++	}
++	/* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
++	uint64_t mpidr = topology->cpus[logical].phys_id;
++	unsigned int aff0 = mpidr & 0xff;
++	if (aff0 >= 16) {
++		panic("VEUX CPU: SGI target requires unsupported range selector");
++	}
++	uint64_t sgi = (((mpidr >> 32) & 0xff) << 48) |
++	    (((mpidr >> 16) & 0xff) << 32) |
++	    (((mpidr >> 8) & 0xff) << 16) |
++	    ((uint64_t)VEUX_IPI_SGI << 24) | (1ULL << aff0);
++	__builtin_arm_dsb(DSB_ISHST);
++	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
++	__builtin_arm_isb(ISB_SY);
++}
++
++kern_return_t
++VeuxCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
++{
++	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
++	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
++	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
++	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
++		panic("VEUX CPU: cpu=%u unsupported restart", getCPUNumber());
++	}
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&veux_secondary_entry);
++	IOLog("VEUX CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
++	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	__builtin_arm_dsb(DSB_SY);
++	int32_t rc = veux_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++	IOLog("VEUX CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
++	/* cpu_start() discards PE_cpu_start's return; do not silently carry on. */
++	if (rc != 0) {
++		panic("VEUX CPU: cpu=%u NOT alive: PSCI CPU_ON rc=%d", getCPUNumber(), rc);
++	}
++	return KERN_SUCCESS;
++}
++
++void
++VeuxCPU::quiesceCPU(void)
++{
++	panic("VEUX CPU: CPU quiesce is not implemented");
++}
++
++void
++VeuxCPU::haltCPU(void)
++{
++	panic("VEUX CPU: CPU halt/suspend is not implemented");
++}
++
++const OSSymbol *
++VeuxCPU::getCPUName(void)
++{
++	return cpuName;
++}
++#endif /* VEUX */
+diff --git a/iokit/Kernel/arm/VeuxPlatformExpert.cpp b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+@@ -0,0 +1,240 @@
++/*
++ * Minimal device-tree platform expert for Redmi Note 11 Pro 5G (veux).
++ * Uses XNU's normal platform, power-domain and nub initialization. Hardware
++ * interrupt and power-management services are supplied by separate drivers.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(VEUX)
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int veux_spmi_init(void);
++extern "C" int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++
++class VeuxPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(VeuxPlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++};
++
++/*
++ * Real-time clock: PMK8350 RTC (vendor DT rtc@6100 on pmk8350, SPMI SID 6). Registers as
++ * Linux rtc-pm8xxx pmk8350_regs: CTRL 0x6146 (bit 7 enabled), READ 0x6148..0x614b, a
++ * little-endian seconds counter. Android does not write it: it keeps an offset of its own
++ * (time_daemon), so the counter alone may not be the date. Time = counter + veuxrtcoffset
++ * (boot-arg, seconds, default 0). When iOS sets the time, the offset it implies is kept
++ * for this boot and logged, to be passed as veuxrtcoffset.
++ */
++extern "C" void veux_spmi_pon_log(void);
++static long veux_rtc_offset;
++static bool veux_rtc_offset_read;
++
++static bool
++veux_rtc_counter(uint32_t *out)
++{
++	uint8_t ctrl, b[4], again;
++	if (veux_spmi_init() != 0 || veux_spmi_read(6, 0x6146, &ctrl) != 0) {
++		return false;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (veux_spmi_read(6, 0x6148 + i, &b[i]) != 0) {
++				return false;
++			}
++		}
++		/* The low byte may have carried while the others were read. */
++		if (veux_spmi_read(6, 0x6148, &again) != 0) {
++			return false;
++		}
++		if (again >= b[0]) {
++			*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++			static bool logged;
++			if (!logged) {
++				veux_spmi_pon_log();	/* once, with the first clock read: why the PMIC last reset */
++				logged = true;
++				IOLog("VEUX RTC: ctrl=%#x (%s) counter=%u\n", ctrl, (ctrl & 0x80) ? "enabled" : "off", *out);
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++long
++VeuxPlatformExpert::getGMTTimeOfDay(void)
++{
++	if (!veux_rtc_offset_read) {
++		veux_rtc_offset_read = true;
++		long off = 0;
++		if (PE_parse_boot_argn("veuxrtcoffset", &off, sizeof(off))) {
++			veux_rtc_offset = off;
++		}
++	}
++	uint32_t counter;
++	if (!veux_rtc_counter(&counter)) {
++		IOLog("VEUX RTC: read failed\n");
++		return 0;
++	}
++	long secs = (long)counter + veux_rtc_offset;
++	IOLog("VEUX RTC: time %ld (offset %ld)\n", secs, veux_rtc_offset);
++	return secs;
++}
++
++void
++VeuxPlatformExpert::setGMTTimeOfDay(long secs)
++{
++	uint32_t counter;
++	if (veux_rtc_counter(&counter)) {
++		veux_rtc_offset = secs - (long)counter;
++		IOLog("VEUX RTC: iOS set the time to %ld; veuxrtcoffset=%ld\n", secs, veux_rtc_offset);
++	}
++}
++
++OSDefineMetaClassAndStructors(VeuxPlatformExpert, IODTPlatformExpert);
++
++/*
++ * IOKit busy services. On the phone (10/12/2026) Settings > General > About waited minutes in
++ * SCNetworkInterfaceCopyAll -> wait_for_IOKit_to_quiesce: configd's InterfaceNamer only says
++ * IOKit is quiet when the registry root's busy count is 0. At 90 s and 180 s after start,
++ * log the root's busy state and every busy service none of whose children is busy (the ones
++ * holding it), with its class, name and busy count.
++ */
++#include <IOKit/IORegistryEntry.h>
++#include <kern/thread.h>
++#include <libkern/c++/OSKext.h>
++
++static void
++veux_busy_dump(const char *when)
++{
++	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
++	IOService *rs = OSDynamicCast(IOService, root);
++	IOLog("VEUX BUSY %s: root busy %u\n", when, rs ? (unsigned)rs->getBusyState() : 0u);
++	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	if (!it) {
++		return;
++	}
++	unsigned n = 0;
++	IORegistryEntry *e;
++	while ((e = it->getNextObject()) != NULL && n < 40) {
++		IOService *s = OSDynamicCast(IOService, e);
++		if (!s || s->getBusyState() == 0) {
++			continue;
++		}
++		bool child_busy = false;
++		OSIterator *ci = s->getChildIterator(gIOServicePlane);
++		if (ci) {
++			IORegistryEntry *c;
++			while ((c = (IORegistryEntry *)ci->getNextObject()) != NULL) {
++				IOService *cs = OSDynamicCast(IOService, c);
++				if (cs && cs->getBusyState()) {
++					child_busy = true;
++					break;
++				}
++			}
++			ci->release();
++		}
++		if (!child_busy) {
++			IOLog("VEUX BUSY %s: %s '%s' busy %u\n", when, s->getMetaClass()->getClassName(), s->getName(),
++			    (unsigned)s->getBusyState());
++			n++;
++		}
++	}
++	it->release();
++}
++
++static void
++veux_busy_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	/*
++	 * On the phone (10/12/2026) the busy log at 90 s and 180 s showed only the service root
++	 * (IOPlatformExpertDevice) busy, by 1: the count IOStartIOKit adds until the IOKit daemon
++	 * (kernelmanagerd) sends the kext personalities, which it never does here. configd waits
++	 * for a quiet registry before it lists network interfaces (Settings > General > About,
++	 * the Wi-Fi address), so About waited for that wait to time out. If no daemon has checked
++	 * in 60 s after boot, do what its check-in does (OSKext.cpp, kext request "load file set"):
++	 * mark it active, start the deferred matching, drop the count. OSKext.cpp then skips it.
++	 */
++	IOSleep(60000);
++	if (OSKext::iokitDaemonAvailable() && !OSKext::iokitDaemonActive()) {
++		IOLog("VEUX BUSY: no IOKit daemon check-in after 60 s; releasing the registry\n");
++		OSKext::setIOKitDaemonActive();
++		OSKext::setDeferredLoadSucceeded(TRUE);
++		IOService::iokitDaemonLaunched();
++	}
++	IOSleep(30000);
++	veux_busy_dump("90s");
++}
++
++bool
++VeuxPlatformExpert::start(IOService *provider)
++{
++	IOLog("VEUX: starting device-tree platform expert\n");
++	if (!IODTPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("VEUX: platform expert registered\n");
++	/* IOKitInitializeTime waits up to 30 s for this, then reads the time from us. */
++	publishResource("IORTC");
++	thread_t t;
++	if (kernel_thread_start(veux_busy_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++	return true;
++}
++
++const char *
++VeuxPlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++VeuxPlatformExpert::excludeList(void)
++{
++	return "('chosen', 'defaults', 'cpus', 'options')";
++}
++
++void
++VeuxPlatformExpert::processTopLevel(IORegistryEntry *root)
++{
++	/*
++	 * The stock implementation requires an Apple NVRAM /options node.
++	 * VEUX has no NVRAM controller; publish real CPU/device nodes without
++	 * inventing one. createNubs adds the topology's logical CPU/cluster IDs.
++	 */
++	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++
++	/*
++	 * No AppleARMIO driver publishes the /arm-io children: do it here so
++	 * built-in drivers (the display, AppleCLCD) can match them. The GIC is
++	 * driven by the platform code and gets no nub. The nubs hang off this
++	 * platform expert: IOPlatformDevice::compareName asks its provider.
++	 */
++	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
++	if (armio != NULL) {
++		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
++		armio->release();
++	}
++}
++
++/*
++ * hw.target / hw.product come from IODTPlatformExpert: the first root
++ * "compatible" string and "model" (D22AP / iPhone10,3 in the ADT), which
++ * is what the iPhone userland (MobileGestalt) expects.
++ */
++#endif /* VEUX */
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -13211,7 +13211,9 @@ try_codeless:
+ 		 * dext and codeless kext personalities should have all been
+ 		 * delivered via this one call.
+ 		 */
+-		if (!daemon_ready) {
++		/* veux: the platform expert may have done this already when no daemon came (see
++		 * VeuxPlatformExpert.cpp veux_busy_thread); the root's busy count must drop once. */
++		if (!daemon_ready && !OSKext::iokitDaemonActive()) {
+ 			OSKext::setIOKitDaemonActive();
+ 			OSKext::setDeferredLoadSucceeded(TRUE);
+ 			IOService::iokitDaemonLaunched();
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -56,6 +56,7 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/device_tree.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/veux_early.h>
+ #include <arm/pmap.h>
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -346,6 +347,9 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	veux_early_args(args->CommandLine);
++	veux_early_mark(1, "arm_init entered (MMU on)");
++
+ 	arm_setup_pre_sign();
+ 
+ 	arm_slide_rebase_and_sign_image();
+@@ -362,6 +366,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	veux_early_mark(2, "PE_init_platform done");
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -423,6 +428,7 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	veux_early_mark(3, "ml_parse_cpu_topology done");
+ 
+ 
+ 	master_cpu = ml_get_boot_cpu_number();
+@@ -453,11 +459,13 @@ arm_init(
+ 	 */
+ 	thread->machine.preemption_count = 0;
+ 	cpu_bootstrap();
++	veux_early_mark(4, "cpu_bootstrap done");
+ 
+ 	rtclock_early_init();
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
+ 	kernel_startup_bootstrap();
++	veux_early_mark(5, "kernel_startup_bootstrap done");
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+@@ -466,6 +474,7 @@ arm_init(
+ 
+ 	cpu_init();
+ 
++	veux_early_mark(6, "cpu_init done");
+ 	processor_bootstrap();
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+@@ -513,7 +522,9 @@ arm_init(
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
++	veux_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
++	veux_early_mark(15, "arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -526,9 +537,15 @@ arm_init(
+ 	PE_consistent_debug_inherit();
+ 
+ 	/* Setup debugging output. */
++	veux_early_mark(16, "calling serial_init");
+ 	const unsigned int serial_exists = serial_init();
++	veux_early_mark(19, "serial_init returned");
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
++	veux_early_mark(20, "kprintf startup complete");
++	if (serial_exists) {
++		veux_early_disable();
++	}
+ 
+ 	serialmode = 0;
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -62,7 +62,18 @@
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
+ 
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * veux: the phone's drivers map much more device memory than an iPhone's (framebuffer, GPU, clock
++ * controllers, the shared memory with the DSPs, the DSPs' firmware regions: 44 MiB for the ADSP).
++ * On the phone (10/12/2026) mapping the 2 MiB SMEM panicked the kernel: kmem_alloc(io_submap,
++ * 2097152) failed with KERN_NO_SPACE. 256 MiB of kernel address space for device mappings.
++ */
++#define IO_MAP_SIZE            (256ul << 20)
++#else
+ #define IO_MAP_SIZE            (8ul << 20)
++#endif
+ 
+ __startup_data static struct mach_vm_range io_range;
+ static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4676,8 +4676,9 @@ pmap_page_protect_options_with_flush_range(
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				/* ptep_get_iommu() only exists in Apple's PPL builds: report the raw PV entry */
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu pte %p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -5816,6 +5817,9 @@ pmap_construct_pte(
+ 	return pte;
+ }
+ 
++/* defined further down; used by pmap_enter_options_internal() */
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -11623,7 +11627,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL: nothing can lock pages down (pmap_ppl_lockdown_pages is PPL-only) */
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
+@@ -11633,7 +11638,7 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
+diff --git a/osfmk/arm/pmap/pmap_misc.c b/osfmk/arm/pmap/pmap_misc.c
+--- a/osfmk/arm/pmap/pmap_misc.c
++++ b/osfmk/arm/pmap/pmap_misc.c
+@@ -38,6 +38,19 @@
+  */
+ 
+ 
++#if SCHED_HYGIENE_DEBUG && (DEVELOPMENT || DEBUG) && !XNU_MONITOR
++/*
++ * veux: pmap.h declares this out of line for these configs, but the only
++ * definition ships in Apple's closed per-SoC pmap. Without the PPL there is
++ * no extra state to check.
++ */
++bool
++pmap_pending_preemption(void)
++{
++	return _pmap_pending_preemption_real();
++}
++#endif /* SCHED_HYGIENE_DEBUG && (DEVELOPMENT || DEBUG) && !XNU_MONITOR */
++
+ void
+ pmap_abandon_measurement(void)
+ {
+diff --git a/osfmk/arm64/amcc_rorgn_common.c b/osfmk/arm64/amcc_rorgn_common.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_common.c
+@@ -0,0 +1,9 @@
++/*
++ * veux: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on VEUX (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t veux_no_amcc_rorgn __attribute__((unused)) = 0;
+diff --git a/osfmk/arm64/amcc_rorgn_ppl.c b/osfmk/arm64/amcc_rorgn_ppl.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_ppl.c
+@@ -0,0 +1,9 @@
++/*
++ * veux: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on VEUX (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t veux_no_amcc_rorgn __attribute__((unused)) = 0;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -41,6 +41,7 @@
+ #include <machine/atomic.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
++#include <arm64/veux_early.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+ #include <pexpert/arm64/boot.h>
+@@ -1812,6 +1813,44 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
+ 
++#if XNU_MONITOR
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING 0ULL
++#else
++/*
++ * arm_vm_physmap_slide() preserves each PA's block offset. Each PTOV entry
++ * can therefore consume up to one extra twig of VA space. Reserve that
++ * space in both the aperture bound and its L1 allocation, including the
++ * ARM_LARGE_MEMORY configuration used by VEUX's non-PPL kernel.
++ */
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
++#endif
++
++#if defined(VEUX)
++/*
++ * The reserved low-globals/kernel region is excluded from VM allocation.
++ * Use the otherwise empty 32MB block above low globals and below gVirtBase
++ * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown.
++ */
++#define VEUX_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++
++static void
++veux_early_map_final(void)
++{
++	const vm_map_address_t va = VEUX_EARLY_FB_VA;
++	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
++	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
++	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
++	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++	assert(*slot == ARM_TTE_EMPTY);
++	*slot = 0x85200000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	__asm__ volatile("dsb ishst" ::: "memory");
++}
++#endif
++
+ void
+ arm_vm_init(uint64_t memory_size, boot_args * args)
+ {
+@@ -1859,7 +1898,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
++	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE + ARM64_PHYSMAP_ALIGNMENT_PADDING) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+@@ -1883,10 +1922,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
+-	physmap_end = physmap_base + real_phys_size;
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #else
+-	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	static_memory_end = physmap_base + mem_size + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2140,18 +2179,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	arm_set_user_tbi();
+ 
++#if defined(VEUX)
++	/* phystokv() must still refer to the bootstrap aperture here. */
++	veux_early_map_final();
++#endif
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+ 	ml_enable_monitor();
+ 
++#if defined(VEUX)
++	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
++	veux_early_relocate(VEUX_EARLY_FB_VA);
++#endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+ 	flush_mmu_tlb();
++	veux_early_mark(10, "TTBR0 off; TLB flushed");
+ 	kva_active = TRUE;
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
+ 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
++	veux_early_mark(11, "physmap table pointers rebound");
+ 
+ 	// From here on out, we're off the bootstrap translation tables.
+ 
+@@ -2244,7 +2293,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+     }
+ #endif
+ #endif
++	veux_early_mark(12, "calling pmap_bootstrap");
+ 	pmap_bootstrap(dynamic_memory_begin);
++	veux_early_mark(13, "pmap_bootstrap done");
+ 
+ 	disable_preemption();
+ 
+@@ -2295,6 +2346,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		va_l1 = va_l2_end;
+ 		cpu_l1_tte++;
+ 	}
++	veux_early_mark(14, "early I/O page tables ready");
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	/*
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -212,6 +212,7 @@ L_ipui_loop:
+ 	.globl EXT(CleanPoC_Dcache)
+ 	.globl EXT(clean_mmu_dcache)
+ LEXT(CleanPoC_Dcache)
++LEXT(clean_mmu_dcache)		/* veux: was exported without a label */
+ #if  defined(APPLE_ARM64_ARCH_FAMILY)
+ 	dsb		sy
+ 	ret
+@@ -342,6 +343,23 @@ LEXT(CleanPoC_DcacheRegion_Force)
+ 	b		EXT(CleanPoC_DcacheRegion_internal)
+ #endif /* APPLE_ARM64_ARCH_FAMILY */
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ *	void CleanPoC_DcacheRegion_Force_nopreempt(vm_offset_t va, size_t length)
++ *	void CleanPoC_DcacheRegion_Force_nopreempt_nohid(vm_offset_t va, size_t length)
++ *
++ *		veux: the Apple variants toggle HID bits around DC CVAC; generic
++ *		ARMv8 has no such bits, so both are the plain region clean.
++ */
++	.text
++	.align 2
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt)
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++	b		EXT(CleanPoC_DcacheRegion_internal)
++#endif /* !APPLE_ARM64_ARCH_FAMILY */
++
+ /*
+  *	void FlushPoC_Dcache(void)
+  *
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -922,6 +922,19 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(VEUX)
++		/* The reset stub loads these through physical addresses with caches off.
++		 * Use VA range cleans to PoC, including on coherent-I/O builds. */
++		extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++		CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
++		__builtin_arm_dsb(DSB_SY);
++#endif
+ #if defined(KERNEL_INTEGRITY_CTRR)
+ 
+ 		/* First CPU being started within a cluster goes ahead to lock CTRR for cluster;
+@@ -950,6 +963,21 @@ cpu_start(int cpu)
+ }
+ 
+ 
++#if defined(VEUX)
++/* Bring-up observer: the self-SGI clears SIGPdisabled after IRQs unmask. */
++boolean_t veux_cpu_signal_is_enabled(unsigned int cpu);
++boolean_t
++veux_cpu_signal_is_enabled(unsigned int cpu)
++{
++	if (cpu >= MAX_CPUS) {
++		return FALSE;
++	}
++	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif
++
++
+ void
+ cpu_timebase_init(boolean_t from_boot)
+ {
+diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/kpc.c
+@@ -0,0 +1,159 @@
++/*
++ * veux: arm64 kpc backend. Apple's osfmk/arm64/kpc.c programs the Apple
++ * PMU (implementation-defined system registers) and ships only in the KDK's
++ * closed per-SoC library. xnu does not build without kperf, and kperf needs
++ * kpc, so this backend reports no counters at all: every class is empty and
++ * every configuration request fails cleanly.
++ */
++
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <kern/processor.h>
++#include <sys/errno.h>
++#include <kern/kpc.h>
++
++int kpc_pc_capture = 0;
++
++void
++kpc_arch_init(void)
++{
++}
++
++uint32_t
++kpc_get_classes(void)
++{
++	return 0;
++}
++
++int
++kpc_get_pmu_version(void)
++{
++	return KPC_PMU_ERROR;
++}
++
++uint32_t
++kpc_fixed_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_fixed_config_count(void)
++{
++	return 0;
++}
++
++uint64_t
++kpc_fixed_max(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_config_count(uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++uint64_t
++kpc_configurable_max(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_rawpmu_config_count(void)
++{
++	return 0;
++}
++
++int
++kpc_get_rawpmu_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++boolean_t
++kpc_is_running_fixed(void)
++{
++	return FALSE;
++}
++
++boolean_t
++kpc_is_running_configurable(uint64_t pmc_mask __unused)
++{
++	return FALSE;
++}
++
++int
++kpc_get_fixed_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_fixed_counters(uint64_t *counterv __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_config(kpc_config_t *configv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_counters(uint64_t *counterv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_all_cpus_counters(uint32_t classes __unused, int *curcpu, uint64_t *buf __unused)
++{
++	if (curcpu) {
++		*curcpu = cpu_number();
++	}
++	return 0;
++}
++
++int
++kpc_set_config_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_period_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_running_arch(struct kpc_running_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_sw_inc(uint32_t mask __unused)
++{
++	return ENOTSUP;
++}
++
++void
++kpc_idle(void)
++{
++}
++
++void
++kpc_idle_exit(void)
++{
++}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -742,6 +742,39 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
++#if defined(VEUX)
++/*
++ * veux: no platform halt/restart handler is registered, so PEHaltRestart()
++ * returns and the CPU spun forever with the panel still on ("CPU halted").
++ * Ask the firmware instead, over PSCI (smc conduit, as veux_psci_cpu_on):
++ * SYSTEM_OFF (0x84000008) to power off, SYSTEM_RESET (0x84000009) to reboot.
++ * Neither returns on success. Boot-arg veuxpsci_off=0 keeps the old spin.
++ */
++static void
++veux_psci_system(uint64_t fid)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++}
++
++/*
++ * Set by kern.veuxreboot for a restart with a reason (fastboot, recovery): a warm reset, PSCI SYSTEM_RESET2 with
++ * SYSTEM_WARM_RESET, as Linux's reboot does with reboot_mode=warm. k63 (11/12/2026): with the reason in IMEM and in
++ * the PMIC (SDAM 0x7148 read back 0x4), SYSTEM_RESET (cold) still came back to iOS. If the firmware does not have
++ * SYSTEM_RESET2 the call returns, and the cold reset follows.
++ */
++int veux_reboot_warm;
++
++static void
++veux_psci_reset2_warm(void)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000012ULL;	/* SYSTEM_RESET2, 64-bit */
++	register uint64_t x1 __asm__("x1") = 0;			/* SYSTEM_WARM_RESET */
++	register uint64_t x2 __asm__("x2") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2) : : "x3", "memory");
++}
++#endif
++
+ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+@@ -753,6 +786,16 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(VEUX)
++	uint32_t veux_off = 1;
++	(void)PE_parse_boot_argn("veuxpsci_off", &veux_off, sizeof(veux_off));
++	if (veux_off) {
++		if (reboot && veux_reboot_warm) {
++			veux_psci_reset2_warm();
++		}
++		veux_psci_system(reboot ? 0x84000009ULL : 0x84000008ULL);
++	}
++#endif
+ 	while (1) {
+ 		;
+ 	}
+@@ -954,6 +997,16 @@ ml_parse_cpu_topology(void)
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+ 
++#if defined(VEUX)
++	/* Opt in to SMP: cpus=N (N <= VEUX_SMP_MAX_CPUS; cores 6-7 are the A78s). */
++	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
++		cpu_boot_arg = 1;
++	}
++	if (cpu_boot_arg > VEUX_SMP_MAX_CPUS) {
++		cpu_boot_arg = VEUX_SMP_MAX_CPUS;
++	}
++#endif
++
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+ 	if (cpus_boot_arg_present && cpumask_boot_arg_present) {
+@@ -1077,8 +1130,14 @@ ml_parse_cpu_topology(void)
+ 		}
+ #endif
+ 
++#if defined(VEUX)
++		/* Aff1 encodes the core on SM6375, not an Apple cluster ID. */
++		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
++		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
++#else
+ 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", MPIDR_CLUSTER_ID(cpu->phys_id));
+ 		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", MPIDR_CPU_ID(cpu->phys_id));
++#endif
+ 
+ 		cluster->num_cpus++;
+ 		cluster->cpu_mask |= 1ULL << cpu->cpu_id;
+@@ -2164,6 +2223,18 @@ ml_get_decrementer(void)
+ 	return dec;
+ }
+ 
++#if defined(VEUX)
++/*
++ * veux: arm_vm_init() calls this unconditionally; Apple's definition (it
++ * enters the PPL/monitor) ships only in the closed per-SoC library. There is
++ * no monitor on VEUX.
++ */
++void
++ml_enable_monitor(void)
++{
++}
++#endif /* VEUX */
++
+ boolean_t
+ ml_get_timer_pending(void)
+ {
+diff --git a/osfmk/arm64/ppl/sart.h b/osfmk/arm64/ppl/sart.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/ppl/sart.h
+@@ -0,0 +1,13 @@
++/*
++ * veux: Apple's SART (IOMMU for NVMe/ANS) header is not in the open
++ * source drop. There is no SART on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_SART_H_
++#define _ARM64_PPL_SART_H_
++
++static inline void
++sart_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_SART_H_ */
+diff --git a/osfmk/arm64/ppl/uat.h b/osfmk/arm64/ppl/uat.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/ppl/uat.h
+@@ -0,0 +1,13 @@
++/*
++ * veux: Apple's UAT (GPU unified address translator) header is not in the
++ * open source drop. No UAT on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_UAT_H_
++#define _ARM64_PPL_UAT_H_
++
++static inline void
++uat_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_UAT_H_ */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -213,6 +213,14 @@
+ /* D-Cache. */
+ #define MMU_CLINE   6
+ 
++#elif defined (VEUX) /* Qualcomm Kryo 660: Cortex-A78 + Cortex-A55 */
++
++/* I-Cache. */
++#define MMU_I_CLINE 6
++
++/* D-Cache. */
++#define MMU_CLINE   6
++
+ #elif defined (VMAPPLE)
+ 
+ /* I-Cache. */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -32,6 +32,7 @@
+ #include <arm/misc_protos.h>
+ #include <arm/thread.h>
+ #include <arm/rtclock.h>
++#include <arm/machine_cpu.h>
+ #include <arm/trap.h> /* for IS_ARM_GDB_TRAP() et al */
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
+@@ -1855,6 +1856,42 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ 
+ 
++#if defined(VEUX)
++	/*
++	 * veux: TrustZone owns GIC Group 0, so the timer and IPIs that other
++	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
++	 */
++	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
++	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++
++	if (intid >= 1020 && intid <= 1023) {
++		return; /* spurious */
++	}
++	if (intid == veux_vtimer_intid) {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
++		cdp->cpu_decrementer = -1; /* Large */
++		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
++		rtclock_intr(TRUE);
++		INTERRUPT_MASKED_DEBUG_END();
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++	} else if (intid < 16) {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
++		/* Ack before handling so an IPI raised meanwhile is not lost */
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		__builtin_arm_isb(ISB_SY);
++		cpu_signal_handler();
++	} else {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
++		if (cdp->interrupt_handler) {
++			cdp->interrupt_handler(cdp->interrupt_target,
++			    cdp->interrupt_refCon,
++			    cdp->interrupt_nub,
++			    intid);
++		}
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++	}
++	__builtin_arm_isb(ISB_SY);
++#else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+ #if USE_APPLEARMSMP
+@@ -1866,6 +1903,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	    cdp->interrupt_nub,
+ 	    cdp->interrupt_source);
+ #endif
++#endif /* VEUX */
+ 
+ 	entropy_collect();
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -143,8 +143,8 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++#if HAS_CLUSTER || defined(VEUX)
++	and		x0, x15, #0xFFFF					// Full Aff1:Aff0 (VEUX: core in Aff1)
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
+@@ -198,8 +198,8 @@ Lskip_cpu_reset_handler:
+ 	.align 3
+ 	.global EXT(LowResetVectorEnd)
+ LEXT(LowResetVectorEnd)
+-	.global	EXT(SleepToken)
+ #if WITH_CLASSIC_S2R
++	.global	EXT(SleepToken)
+ LEXT(SleepToken)
+ 	.space	(stSize_NUM),0
+ #endif
+@@ -279,6 +279,56 @@ LEXT(LowExceptionVectorBase)
+ LEXT(bootstrap_instructions)
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
++#if defined(VEUX)
++/* PSCI CPU_ON entry (physical): x0=context_id, no stack, MMU/caches off.
++ * Keep this separate from __start (which requires x0=boot_args PA).
++ * Firmware may return at EL1 or EL2; check before accessing EL1 state.
++ * The EL2 path assumes no resident hypervisor and CNTVOFF_EL2=0 on boot.
++ */
++	.align 2
++	.globl EXT(veux_secondary_entry)
++LEXT(veux_secondary_entry)
++	msr		DAIFSet, #0xf
++	mrs		x1, CurrentEL
++	cmp		x1, #0x4
++	b.eq	Lveux_secondary_el1
++	cmp		x1, #0x8
++	b.ne	Lveux_secondary_bad_el
++	adrp	x1, EXT(LowExceptionVectorBase)@page
++	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	msr		VBAR_EL2, x1
++	/* No stage 2, AArch64 EL1, no EL2 interrupt or FP/debug traps. */
++	mov		x1, #(1 << 31)
++	msr		HCR_EL2, x1
++	msr		VTTBR_EL2, xzr
++	msr		CPTR_EL2, xzr
++	msr		MDCR_EL2, xzr
++	mov		x1, #3
++	msr		CNTHCTL_EL2, x1
++	msr		CNTVOFF_EL2, xzr
++	/* Permit ICC_SRE_EL1 and GIC CPU interface system-register access. */
++	mrs		x1, ICC_SRE_EL2
++	orr		x1, x1, #1
++	orr		x1, x1, #8
++	msr		ICC_SRE_EL2, x1
++	/* Known Armv8 SCTLR RES1 bits, M/C/I off, little endian. */
++	MOV64	x1, 0x30d00800
++	msr		SCTLR_EL1, x1
++	isb
++	adrp	x1, Lveux_secondary_el1@page
++	add		x1, x1, Lveux_secondary_el1@pageoff
++	msr		ELR_EL2, x1
++	mov		x1, #0x3c5			// DAIF masked, AArch64 EL1h
++	msr		SPSR_EL2, x1
++	eret
++Lveux_secondary_bad_el:
++	b		.
++Lveux_secondary_el1:
++	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
++	msr		SPSel, #1
++	b		EXT(LowResetVectorBase)
++#endif /* VEUX */
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+@@ -463,6 +513,25 @@ LEXT(start_first_cpu)
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
++#if defined(VEUX)
++	/* Stage 0: white 64x32 band, no stack or page tables needed. */
++	MOV64	x0, (0x85200000 + 2368 * 4320)
++	mov		w1, #-1
++	mov		x2, #32
++	mov		x4, #4320
++Lveux_mark_row:
++	mov		x3, #64
++	mov		x5, x0
++Lveux_mark_pixel:
++	str		w1, [x5], #4
++	subs	x3, x3, #1
++	b.ne	Lveux_mark_pixel
++	add		x0, x0, x4
++	subs	x2, x2, #1
++	b.ne	Lveux_mark_row
++	dsb		sy
++#endif
++
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+@@ -609,6 +678,23 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++#if defined(VEUX)
++	/*
++	 * Splash framebuffer: one 32MB Normal-NC block in the EXISTING V=P
++	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
++	 * create_bootstrap_mapping would replace the RAM L2 table.
++	 * VEUX uses 16K pages and all bring-up RAM is below 4GB, so the first
++	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
++	 */
++	MOV64	x10, 0x85200000
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	add		x13, x25, #(2 * PGBYTES)
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++#endif
++
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -707,6 +793,12 @@ common_start:
+ 	ic		iallu
+ #endif
+ 
++#if defined(VEUX)
++	/* Complete local TLB/I-cache invalidation before enabling the MMU. */
++	dsb		sy
++	isb
++#endif
++
+ 	/* If x21 is not 0, then this is either the start_cpu path or
+ 	 * the resume_idle_cpu path.  cpu_ttep should already be
+ 	 * populated, so just switch to the kernel_pmap now.
+@@ -745,11 +837,11 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
+-#if !VMAPPLE
++#if !VMAPPLE && !defined(VEUX)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+ 	bne		.
+-#endif /* !VMAPPLE */
++#endif /* !VMAPPLE && !VEUX */
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/tunables/tunables.s
+@@ -0,0 +1,7 @@
++/*
++ * veux: Apple's per-SoC CPU tunables (implementation-defined HID/ACC
++ * register settings applied in start.s) are not in the open source drop,
++ * and none of them exist on Cortex-A78/A55. APPLY_TUNABLES does nothing.
++ */
++.macro APPLY_TUNABLES midr, tmp1, tmp2
++.endmacro
+diff --git a/osfmk/arm64/veux_early.c b/osfmk/arm64/veux_early.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/veux_early.c
+@@ -0,0 +1,162 @@
++/*
++ * Redmi Note 11 Pro 5G bootstrap console. No allocation, locks, ADT parsing or
++ * per-CPU state: panic() can reach this before a current thread exists.
++ * start.s maps the splash framebuffer VA=PA as Normal Non-Cacheable memory.
++ * arm_vm_init installs a reserved kernel VA alias before removing TTBR0;
++ * retain this console until the normal framebuffer serial console is ready.
++ */
++#include <arm64/veux_early.h>
++
++#if defined(VEUX)
++#include <stdint.h>
++#include <kern/misc_protos.h>
++
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x85200000;
++#define EARLY_FB early_fb
++#define EARLY_WIDTH 1080u
++#define EARLY_HEIGHT 2400u
++#define EARLY_STRIDE (4320u / 4)
++#define EARLY_SCALE 2u
++#define EARLY_CELL_W (8u * EARLY_SCALE)
++#define EARLY_CELL_H (16u * EARLY_SCALE)
++#define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
++#define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
++
++extern unsigned char iso_font[256 * 16];
++
++/* Initialized data must remain writable until disable, including panics. */
++static unsigned int early_row, early_col;
++static unsigned int early_started, early_disabled, early_panicking;
++/* Nothing drawn (markers, bar) unless the boot-args hold veuxconsole=1; panics draw. */
++static unsigned int early_quiet;
++
++void
++veux_early_args(const char *cmdline)
++{
++	static const char key[] = "veuxconsole=1";
++	early_quiet = 1;
++	for (const char *p = cmdline; p && *p; p++) {
++		unsigned int i = 0;
++		while (key[i] && p[i] == key[i]) {
++			i++;
++		}
++		if (!key[i] && (p == cmdline || p[-1] == ' ') && (p[i] == '\0' || p[i] == ' ')) {
++			early_quiet = 0;
++			return;
++		}
++	}
++}
++
++static void
++veux_early_clear_row(void)
++{
++	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
++		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
++		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
++			line[x] = 0xff000000u;
++		}
++	}
++}
++
++void
++veux_early_putc(char c)
++{
++	if (early_disabled || (early_quiet && !early_panicking)) {
++		return;
++	}
++	if (!early_started) {
++		early_started = 1;
++		veux_early_clear_row();
++	}
++	if (c == '\r') {
++		early_col = 0;
++		return;
++	}
++	if (c == '\n' || early_col == EARLY_COLS) {
++		early_col = 0;
++		early_row = (early_row + 1) % EARLY_ROWS;
++		veux_early_clear_row();
++		if (c == '\n') {
++			return;
++		}
++	}
++	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
++	for (unsigned int gy = 0; gy < 16; gy++) {
++		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++			volatile uint32_t *line = EARLY_FB +
++			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
++			    early_col * EARLY_CELL_W;
++			for (unsigned int gx = 0; gx < 8; gx++) {
++				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
++				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++					line[gx * EARLY_SCALE + sx] = pixel;
++				}
++			}
++		}
++	}
++	early_col++;
++}
++
++static void
++veux_early_string(const char *s)
++{
++	while (*s) {
++		veux_early_putc(*s++);
++	}
++}
++
++void
++veux_early_mark(unsigned int stage, const char *label)
++{
++	if (early_disabled || early_quiet || stage > 20) {
++		return;
++	}
++	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
++	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
++		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
++			EARLY_FB[y * EARLY_STRIDE + x] = color;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	veux_early_string("VEUX EARLY ");
++	if (stage >= 10) {
++		veux_early_putc((char)('0' + stage / 10));
++	}
++	veux_early_putc((char)('0' + stage % 10));
++	veux_early_string(": ");
++	veux_early_string(label);
++	veux_early_putc('\n');
++}
++
++void
++veux_early_panic(const char *fmt, va_list *args)
++{
++	if (early_disabled || early_panicking) {
++		return;
++	}
++	early_panicking = 1;
++	veux_early_string("\nVEUX EARLY PANIC: ");
++	va_list copy;
++	va_copy(copy, *args);
++	_doprnt(fmt, &copy, veux_early_putc, 16);
++	va_end(copy);
++	veux_early_putc('\n');
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++veux_early_relocate(uint64_t base)
++{
++	veux_early_mark(8, "leaving bootstrap TTBR0");
++	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	__asm__ volatile("dsb sy" ::: "memory");
++	veux_early_mark(9, "kernel framebuffer VA live");
++}
++
++void
++veux_early_disable(void)
++{
++	early_disabled = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif /* VEUX */
+diff --git a/osfmk/arm64/veux_early.h b/osfmk/arm64/veux_early.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/veux_early.h
+@@ -0,0 +1,29 @@
++/* Screen diagnostics through bootstrap TTBR0 and the final kernel TTBR1. */
++#ifndef _ARM64_VEUX_EARLY_H_
++#define _ARM64_VEUX_EARLY_H_
++
++#include <pexpert/arm64/board_config.h>
++#include <stdarg.h>
++#include <stdint.h>
++
++#if defined(VEUX)
++void veux_early_mark(unsigned int stage, const char *label);
++void veux_early_args(const char *cmdline);
++void veux_early_putc(char c);
++void veux_early_panic(const char *fmt, va_list *args);
++void veux_early_relocate(uint64_t base);
++void veux_early_disable(void);
++#else
++static inline void veux_early_mark(unsigned int stage, const char *label)
++{
++	(void)stage;
++	(void)label;
++}
++static inline void veux_early_disable(void) {}
++static inline void veux_early_args(const char *cmdline)
++{
++	(void)cmdline;
++}
++#endif
++
++#endif
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -266,11 +266,70 @@ _cnputc(char c, bool poll)
+  *             waiting for an interrupt when the hardware device isn't ready
+  * @param size The number of characters to print to the console.
+  */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <pexpert/pexpert.h>
++extern void veux_log_append(const char *c, int size);  /* bsd/dev/veux_ufs.c */
++/*
++ * Console text always goes to the persistent log. It is drawn on the
++ * screen only with boot-arg veuxconsole=1 (until the GUI presents, when
++ * veuxfb_noconsole=1 mutes it again); by default the screen shows no
++ * text from the start (user request: the logs are read from the disk).
++ * A panic always draws.
++ */
++int veux_console_muted = -1;
++
++/*
++ * Whether console text must stay off the screen now. Also asked by the
++ * framebuffer "serial" (pexpert/arm/pe_serial.c), which kprintf reaches
++ * without going through _cnputs (first test of the muted console: some
++ * text still showed on the phone).
++ */
++int veux_console_hidden(void);
++int
++veux_console_hidden(void)
++{
++	if (veux_console_muted < 0) {
++		int show = 0;
++		(void)PE_parse_boot_argn("veuxconsole", &show, sizeof(show));
++		veux_console_muted = show ? 0 : 1;
++	}
++	return veux_console_muted && !panic_active();
++}
++
++/*
++ * Boot-arg veuxverbose=1: the drivers' per-event lines (every exec,
++ * every AppleKeyStore call, IOKit lookups, touches, surfaces) go to the
++ * log too. Default 0: only one-time and error lines.
++ */
++int veux_verbose(void);
++int
++veux_verbose(void)
++{
++	static int v = -1;
++	if (v < 0) {
++		/* veuxdebug=1: one line per event, the process traces (veuxsample, veuxnull, veuxiolog) on their default
++		 * lists, the disk log every second. veuxverbose=1 is the old name. */
++		int on = 0;
++		(void)PE_parse_boot_argn("veuxverbose", &on, sizeof(on));
++		(void)PE_parse_boot_argn("veuxdebug", &on, sizeof(on));
++		v = on ? 1 : 0;
++	}
++	return v;
++}
++#endif
++
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
+ 	extern int disableConsoleOutput;
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_log_append(c, size);
++	if (veux_console_hidden()) {
++		return;
++	}
++#endif
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -84,6 +84,9 @@
+ #include <stdatomic.h>
+ #include <sys/pgo.h>
+ #include <console/serial_protos.h>
++#if defined(__arm64__)
++#include <arm64/veux_early.h>
++#endif
+ #include <IOKit/IOBSD.h>
+ 
+ #if !(MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING)
+@@ -1069,6 +1072,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(VEUX)
++	/* No CPU/thread/debugger state is required for this first panic copy. */
++	veux_early_panic(panic_format_str, panic_args);
++#endif
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -1510,7 +1510,9 @@ task_create_internal(
+ 
+ 	new_task->affinity_space = NULL;
+ 
++#if KPC
+ 	new_task->t_kpc = 0;
++#endif /* KPC */
+ 
+ 	new_task->pidsuspended = FALSE;
+ 	new_task->frozen = FALSE;
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <libkern/section_keywords.h>
+ #include <arm64/proc_reg.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+@@ -16,6 +17,11 @@
+ #define GICR_WAKE_TIMEOUT_NS (1000000000ULL) // timeout for redistributor wakeup (default 1s)
+ MACHINE_TIMEOUT(gicr_wake_timeout_ns, "gicr-wake-timeout", GICR_WAKE_TIMEOUT_NS, MACHINE_TIMEOUT_UNIT_NSEC, NULL);
+ 
++#if defined(VEUX)
++/* Phone default; QEMU virt wires the architected virtual timer to INTID 27. */
++SECURITY_READ_ONLY_LATE(uint32_t) veux_vtimer_intid = VEUX_VTIMER_INTID;
++#endif
++
+ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
+@@ -96,6 +102,23 @@ pe_init_fiq()
+ 			panic("%s: incorrect reg property size in GIC DT node; expecting 32 bytes but got %u bytes", __func__, prop_size);
+ 		}
+ 
++#if defined(VEUX)
++		/* Read only on the boot CPU, before the GIC and RO-late lockdown. */
++		void const *timer_prop;
++		unsigned int timer_size;
++		if (SecureDTGetProperty(entry, "virtual-timer-intid", &timer_prop, &timer_size) == kSuccess) {
++			if (timer_size != sizeof(uint32_t)) {
++				panic("%s: invalid virtual-timer-intid size %u", __func__, timer_size);
++			}
++			uint32_t intid = *(const uint32_t *)timer_prop;
++			if (intid < 16 || intid >= 32) {
++				panic("%s: virtual timer INTID %u is not a PPI", __func__, intid);
++			}
++			veux_vtimer_intid = intid;
++		}
++		kprintf("VEUX GIC: virtual timer INTID %u\n", veux_vtimer_intid);
++#endif
++
+ 		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
+ 
+ 		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
+@@ -141,11 +164,25 @@ pe_init_fiq()
+ 		}
+ 	}
+ 
++#if defined(VEUX)
++	/*
++	 * Real hardware with two security states: Group 0 is TrustZone's and
++	 * non-secure writes to it are ignored. Everything we own is Group 1 NS
++	 * and arrives as an IRQ (see sleh_irq). GICR_IGROUPR0 reads as zero
++	 * from the non-secure side even after this write; delivery still works.
++	 */
++	gicr_write32(GICR_IGROUPR0, 0xFFFFFFFF);
++	for (unsigned int i = 0; i < 32; i += 4) {
++		gicr_write32(GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
++	}
++	gicr_write32(GICR_ISENABLER0, (1U << veux_vtimer_intid) | (1U << VEUX_IPI_SGI));
++#else
+ 	// Configure timers and legacy FIQ to be group 0
+ 	gicr_write32(GICR_IGROUPR0, 0x81FFFFFF);
+ 
+ 	// Enable PPI 27
+ 	gicr_write32(GICR_ISENABLER0, (1 << 27));
++#endif /* VEUX */
+ 
+ 	// Enable system register access
+ 	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
+@@ -153,8 +190,12 @@ pe_init_fiq()
+ 	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
+ 	__builtin_arm_isb(ISB_SY);
+ 
++#if defined(VEUX)
++	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
++#else
+ 	// Set priority masks and binary point for group 0
+ 	__builtin_arm_wsr64("ICC_BPR0_EL1", 0);
++#endif /* VEUX */
+ 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
+ 
+ 	// Set EOI mode of this processor
+@@ -162,12 +203,24 @@ pe_init_fiq()
+ 	icc_ctlr &= ~ICC_CTLR_EOIMODE;
+ 	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
+ 
++#if defined(VEUX)
++	// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1
++	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
++	gicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
++	gicd_write32(GICD_CTLR, gicd_ctlr);
++	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
++		;
++	}
++	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
++	__builtin_arm_isb(ISB_SY);
++#else
+ 	// Enable the forwarding of the vtimer interrupt
+ 	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
+ 	gicd_ctlr |= GICD_CTLR_ENABLEGRP0;
+ 	gicd_write32(GICD_CTLR, gicd_ctlr);
+ 	__builtin_arm_wsr64("ICC_IGRPEN0_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
++#endif /* VEUX */
+ }
+ #else
+ void
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -26,6 +26,7 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/veux_early.h>
+ #include <pexpert/arm/protos.h>
+ #include <kern/sched_prim.h>
+ #if HIBERNATION
+@@ -697,6 +698,188 @@ register_serial_functions(struct pe_serial_functions *fns)
+ 	gPESF = fns;
+ }
+ 
++/*****************************************************************************/
++
++/*
++ * veux: framebuffer "serial" for boards with no usable UART (the Redmi Note
++ * 10 Pro's debug UART engine runs in SPI mode). kprintf output is drawn onto
++ * the boot framebuffer described by the ADT node "veux-fbcon":
++ *   reg    = <phys size>       absolute physical address, not arm-io relative
++ *   width, height              pixels
++ *   stride                     bytes per line, 32bpp
++ * Lines wrap back to the top instead of scrolling; the line after the cursor
++ * is kept blank so the newest output is easy to find.
++ */
++
++extern unsigned char iso_font[256 * 16];
++
++#define FBCON_SCALE     2
++#define FBCON_FG        0xffffffffu
++#define FBCON_BG        0xff000000u
++
++static volatile uint32_t *fbcon_base;
++/*
++ * Optional boot logo, ADT /veux-fbcon "boot-logo": u32 width, u32 height, then one
++ * byte of brightness per pixel. mkpayload.py --logo puts it there from the user's
++ * own IPSW (Apple's applelogo image is not in the repository).
++ */
++static uint8_t const *fbcon_logo;
++static uint32_t fbcon_logo_w, fbcon_logo_h;
++static uint32_t fbcon_width, fbcon_height, fbcon_stride;
++static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
++
++static void
++fbcon_clear_row(uint32_t row)
++{
++	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
++		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++		for (uint32_t x = 0; x < fbcon_width; x++) {
++			line[x] = FBCON_BG;
++		}
++	}
++}
++
++static void
++fbcon_newline(void)
++{
++	fbcon_col = 0;
++	fbcon_row = (fbcon_row + 1) % fbcon_rows;
++	fbcon_clear_row(fbcon_row);
++	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
++}
++
++extern int veux_console_hidden(void);  /* osfmk/console/serial_console.c */
++
++static void
++fbcon_init(void)
++{
++	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
++	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
++	fbcon_col = fbcon_row = 0;
++	/* With the console hidden, what the bootloader left on the screen (its logo) stays
++	 * until iOS draws (user: the screen was black for about 2 minutes), or the boot logo
++	 * is drawn, centred on black, as an iPhone shows it. */
++	if (veux_console_hidden()) {
++		if (fbcon_logo != NULL && fbcon_logo_w <= fbcon_width && fbcon_logo_h <= fbcon_height) {
++			for (uint32_t r = 0; r < fbcon_rows; r++) {
++				fbcon_clear_row(r);
++			}
++			uint32_t x0 = (fbcon_width - fbcon_logo_w) / 2, y0 = (fbcon_height - fbcon_logo_h) / 2;
++			for (uint32_t y = 0; y < fbcon_logo_h; y++) {
++				volatile uint32_t *line = fbcon_base + (y0 + y) * (fbcon_stride / 4) + x0;
++				uint8_t const *src = fbcon_logo + y * fbcon_logo_w;
++				for (uint32_t x = 0; x < fbcon_logo_w; x++) {
++					uint32_t v = src[x];
++					line[x] = 0xff000000u | (v << 16) | (v << 8) | v;
++				}
++			}
++		}
++		return;
++	}
++	for (uint32_t r = 0; r < fbcon_rows; r++) {
++		fbcon_clear_row(r);
++	}
++}
++
++static unsigned int
++fbcon_transmit_ready(void)
++{
++	return 1;
++}
++
++static void
++fbcon_transmit_data(uint8_t c)
++{
++	if (veux_console_hidden()) {
++		return;
++	}
++	if (c == '\r') {
++		fbcon_col = 0;
++		return;
++	}
++	if (c == '\n') {
++		fbcon_newline();
++		return;
++	}
++	if (fbcon_col >= fbcon_cols) {
++		fbcon_newline();
++	}
++	const unsigned char *glyph = iso_font + c * 16;
++	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
++	for (uint32_t gy = 0; gy < 16; gy++) {
++		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
++			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++			for (uint32_t gx = 0; gx < 8; gx++) {
++				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
++				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++					line[gx * FBCON_SCALE + sx] = px;
++				}
++			}
++		}
++	}
++	fbcon_col++;
++}
++
++static unsigned int
++fbcon_receive_ready(void)
++{
++	return 0;
++}
++
++static uint8_t
++fbcon_receive_data(void)
++{
++	return 0;
++}
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) veux_fbcon_serial_functions =
++{
++	.init = fbcon_init,
++	.transmit_ready = fbcon_transmit_ready,
++	.transmit_data = fbcon_transmit_data,
++	.receive_ready = fbcon_receive_ready,
++	.receive_data = fbcon_receive_data,
++	.device = SERIAL_VEUX_FBCON
++};
++
++static void
++fbcon_probe(void)
++{
++	DTEntry entry;
++	uint64_t const *reg;
++	uint32_t const *val;
++	unsigned int size;
++
++	if (SecureDTFindEntry("name", "veux-fbcon", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
++		return;
++	}
++	if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess) {
++		fbcon_width = *val;
++	}
++	if (SecureDTGetProperty(entry, "height", (void const **)&val, &size) == kSuccess) {
++		fbcon_height = *val;
++	}
++	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
++		fbcon_stride = *val;
++	}
++	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
++		return;
++	}
++	if (SecureDTGetProperty(entry, "boot-logo", (void const **)&val, &size) == kSuccess && size >= 8 &&
++	    val[0] && val[1] && (uint64_t)val[0] * val[1] <= size - 8) {
++		fbcon_logo_w = val[0];
++		fbcon_logo_h = val[1];
++		fbcon_logo = (uint8_t const *)&val[2];
++	}
++	veux_early_mark(17, "fbcon config read; mapping");
++	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++	veux_early_mark(18, "fbcon mapping returned");
++	if (fbcon_base != NULL) {
++		register_serial_functions(&veux_fbcon_serial_functions);
++	}
++}
++
+ #if HIBERNATION
+ /**
+  * Transitions the serial driver into a mode that can be run in the hibernation
+@@ -777,6 +960,8 @@ serial_init(void)
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+ 
++	fbcon_probe();
++
+ #ifdef PI3_UART
+ 	if (SecureDTFindEntry("name", "gpio", &entryP) == kSuccess) {
+ 		SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size);
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -36,6 +36,9 @@ void uart_putc_options(char, bool);
+ int uart_getc(void);
+ 
+ void pe_init_fiq(void);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++extern uint32_t veux_vtimer_intid;
++#endif
+ 
+ #ifdef PRIVATE
+ /**
+@@ -47,7 +50,8 @@ typedef enum serial_device {
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PI3_UART=0x4,
+ 	SERIAL_VMAPPLE_UART=0x8,
+-	SERIAL_DCC_UART=0x10
++	SERIAL_DCC_UART=0x10,
++	SERIAL_VEUX_FBCON=0x20
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);
+diff --git a/pexpert/pexpert/arm64/VEUX.h b/pexpert/pexpert/arm64/VEUX.h
+new file mode 100644
+--- /dev/null
++++ b/pexpert/pexpert/arm64/VEUX.h
+@@ -0,0 +1,83 @@
++/*
++ * Board config for the Redmi Note 11 Pro 5G ("veux", Qualcomm SM6375 /
++ * Snapdragon 695): Kryo 660 = Cortex-A78 + Cortex-A55, ARMv8.2, no PAC.
++ *
++ * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
++ * implementation-defined system registers exist), 16K pages and GICv3 like
++ * VMAPPLE. Unlike VMAPPLE the GIC has two security states (GICD_TYPER
++ * SecurityExtn=1): Group 0 belongs to TrustZone, so every interrupt,
++ * including the timer, is a Group 1 IRQ taken through sleh_irq().
++ */
++
++#ifndef _PEXPERT_ARM64_VEUX_H
++#define _PEXPERT_ARM64_VEUX_H
++
++#define NO_MONITOR                1
++#define NO_ECORE                  1
++
++#define VEUX                     1
++
++/*
++ * All eight cores (six A55 + two A78) as one homogeneous SMP cluster:
++ * cpus=N is clamped here. Same ISA level (ARMv8.2), 64-byte lines, PSCI
++ * CPU_ON; the scheduler does not know the A78s are faster (no AMP/P-E
++ * clusters yet).
++ */
++#define VEUX_SMP_MAX_CPUS         8
++
++#define ARM_ARCH_TIMER
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_COHERENT_CACHE__    1
++#define __ARM_DEBUG__             7
++#define __ARM_ENABLE_SWAP__       1
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++#define __ARM_PAN_AVAILABLE__     1
++#define __ARM_16K_PG__            1
++
++#define HAS_GIC_V3                1
++
++#ifndef ASSEMBLER
++#define PLATFORM_PANIC_LOG_DISABLED
++#endif /* ! ASSEMBLER */
++
++/*
++ * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
++ * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
++ * (CNTV) is INTID 16 + 3 = 19.
++ */
++#define VEUX_VTIMER_INTID        19
++#define VEUX_IPI_SGI             1       // SGI used for cross-CPU signals
++
++#define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
++
++#define GICR_PE_SIZE              0x20000 // Size of each redistributor region
++
++/* GICv3 register definitions; see GICv3 spec (Arm IHI 0069G) */
++#define GICD_CTLR                 0x0
++
++/* Non-secure view of GICD_CTLR (DS=0) */
++#define GICD_CTLR_ENABLEGRP1      0x1
++#define GICD_CTLR_ENABLEGRP1A     0x2
++#define GICD_CTLR_ARE_NS          0x10
++#define GICD_CTLR_RWP             0x80000000
++
++#define GICR_TYPER                              0x08
++#define GICR_WAKER                              0x14
++#define GICR_IGROUPR0                           0x10080
++#define GICR_ISENABLER0                         0x10100
++#define GICR_IPRIORITYR0                        0x10400
++
++#define GICR_TYPER_AFFINITY_VALUE_SHIFT         32
++#define GICR_TYPER_LAST                         0x10
++
++#define GICR_WAKER_PROCESSORSLEEP               0x2
++#define GICR_WAKER_CHILDRENASLEEP               0x4
++
++#define ICC_CTLR_EOIMODE                        0x2
++
++#define ICC_SRE_SRE                             0x1
++/* End of GICv3 register definitions */
++
++#endif /* ! _PEXPERT_ARM64_VEUX_H */
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -97,6 +97,17 @@
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+ 
++#ifdef ARM64_BOARD_CONFIG_VEUX
++#include <pexpert/arm64/VEUX.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               1
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++
++#endif  /* ARM64_BOARD_CONFIG_VEUX */
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -390,6 +390,92 @@ PE_slide_devicetree(vm_offset_t slide)
+ 	SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/* whether the boot line names this boot-arg (as its own word, with or without a value) */
++static bool
++veux_line_has(const char *line, const char *name, size_t len)
++{
++	for (const char *t = line; *t != 0;) {
++		while (*t == ' ' || *t == '\t') {
++			t++;
++		}
++		const char *n = *t == '-' ? t + 1 : t;
++		if (strncmp(n, name, len) == 0 && (n[len] == 0 || n[len] == '=' || n[len] == ' ' || n[len] == '\t')) {
++			return true;
++		}
++		while (*t != 0 && *t != ' ' && *t != '\t') {
++			t++;
++		}
++	}
++	return false;
++}
++
++/* whether the boot line has this exact word (as "veuxmetal=0") */
++static bool
++veux_line_word(const char *line, const char *word)
++{
++	size_t len = strlen(word);
++	for (const char *t = line; *t != 0;) {
++		while (*t == ' ' || *t == '\t') {
++			t++;
++		}
++		if (strncmp(t, word, len) == 0 && (t[len] == 0 || t[len] == ' ' || t[len] == '\t')) {
++			return true;
++		}
++		while (*t != 0 && *t != ' ' && *t != '\t') {
++			t++;
++		}
++	}
++	return false;
++}
++
++/*
++ * (veux) What works is on without a boot-arg: each of these the boot line does not name is added at its end, before
++ * anything reads it, so the kernel's drivers and the programs that read kern.bootargs (ArcturusEngine's metal_ws and
++ * metal_procs) see the same line. A boot-arg on the line wins (the first one counts); veuxdefaults=0 adds none.
++ * Metal's two only when veuxmetal is not turned off.
++ */
++static void
++veux_default_bootargs(boot_args *ba)
++{
++	static const char *const defs[] = {
++		"veuxmetal=1", "metal_ws=1", "metal_procs=com.apple.WebKit.GPU", "veuxfbflip=1", "veuxmodem=1", "veuxwlan=2",
++		/*
++		 * (step 42) the rest of what every boot since k100 has had on its line: the root on UFS read-write, no
++		 * console text on the panel, the touch's raw range, the clock's offset, the GPU (mode 4, its zap shader),
++		 * the disk log every second, standard charging, Metal in every app (k124: 26 fps, the user: apps work),
++		 * and launchd's and the watchdog's settings this unsigned system boots with.
++		 */
++		"rd=ufsroot0", "ufsrw=1", "rootrw=1", "veuxfb_noconsole=1", "veuxtouchrawx=8640", "veuxtouchrawy=19200",
++		"veuxrtcoffset=1642597748", "veuxgpu=4", "veuxzap=1", "ufslogsecs=1", "veuxcharge=2", "metal_all=1",
++		"unentitled_ios_sim_launch=1", "ignition_level=1", "wdt_test=no_user_checkin", "launchd_unsecure_cache=1",
++		"wdt=-1",
++	};
++	char *line = ba->CommandLine;
++	if (veux_line_word(line, "veuxdefaults=0")) {
++		return;
++	}
++	bool metal_off = veux_line_word(line, "veuxmetal=0");
++	for (unsigned i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
++		size_t len = 0;
++		while (defs[i][len] != 0 && defs[i][len] != '=') {
++			len++;
++		}
++		if (veux_line_has(line, defs[i], len) || (metal_off && strncmp(defs[i], "metal_", 6) == 0)) {
++			continue;
++		}
++		size_t used = strnlen(line, BOOT_LINE_LENGTH);
++		if (used + 1 + strlen(defs[i]) + 1 > BOOT_LINE_LENGTH) {
++			break;          /* no room: the rest stay off */
++		}
++		if (used != 0) {
++			line[used++] = ' ';
++		}
++		strlcpy(line + used, defs[i], BOOT_LINE_LENGTH - used);
++	}
++}
++#endif
++
+ void
+ PE_init_platform(boolean_t vm_initialized, void *args)
+ {
+@@ -401,6 +487,9 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 	if (PE_state.initialized == FALSE) {
+ 		PE_state.initialized = TRUE;
+ 		PE_state.bootArgs = boot_args_ptr;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		veux_default_bootargs(boot_args_ptr);
++#endif
+ 		PE_state.deviceTreeHead = boot_args_ptr->deviceTreeP;
+ 		PE_state.deviceTreeSize = boot_args_ptr->deviceTreeLength;
+ 		PE_state.video.v_baseAddr = boot_args_ptr->Video.v_baseAddr;

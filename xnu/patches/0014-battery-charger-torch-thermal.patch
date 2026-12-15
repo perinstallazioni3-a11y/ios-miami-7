@@ -1,0 +1,1858 @@
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_gauge.c
+@@ -0,0 +1,552 @@
++/*
++ * veux battery fuel gauge: TI bq27z561 at I2C 0x55 on QUP SE0 (GPIO0 SDA,
++ * GPIO1 SCL; vendor DT qupv3_se0_i2c, bias-pull-up). Software I2C on the TLMM,
++ * as for the touch controller (veux_touch.c). READ ONLY: only bq27z561
++ * standard-command reads (pointer write + 2-byte read). No gauge, charger or
++ * PMIC writes. Callers serialize (VeuxBattery's workloop).
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <IOKit/IOLocks.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int veux_gauge_init(void);
++int veux_gauge_read(uint8_t cmd, uint16_t *out);
++int veux_charger_read(uint8_t reg, uint8_t *out);
++int veux_charger_write(uint8_t reg, uint8_t val);
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
++void veux_i2c_bus_lock(void);
++void veux_i2c_bus_unlock(void);
++int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
++int veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val);
++
++#define GAUGE_TLMM_PA   0x00500000u	/* TLMM tile, pin n at 0x1000 * n */
++/*
++ * The same software I2C also reads the charger, TI bq25890 at 0x6a on QUP SE10
++ * (vendor DT qupv3_se10_i2c: GPIO4 SDA, GPIO5 SCL, bias-pull-up), read-only: the
++ * gauge alone cannot tell whether a charger is in (with the battery near full or
++ * the phone drawing what the charger gives, its current sits around 0 mA, and
++ * at 1 s polling iOS saw "charging" and "not charging" alternate).
++ */
++static uint32_t gauge_sda_pin = 0, gauge_scl_pin = 1;
++#define GAUGE_SDA       gauge_sda_pin
++#define GAUGE_SCL       gauge_scl_pin
++#define CHARGER_SDA     4u
++#define CHARGER_SCL     5u
++#define CHARGER_ADDR    0x6au
++#define GAUGE_ADDR      0x55u
++#define GAUGE_US        5u
++#define GAUGE_CFG(n)    (0x1000u * (n))
++#define GAUGE_IO(n)     (0x1000u * (n) + 4u)
++/* cfg: function 0 (GPIO), pull-up (bits 1:0 = 3), 2 mA; OE (bit 9) drives low. */
++#define GAUGE_RELEASE   0x003u
++#define GAUGE_LOW       0x203u
++
++static vm_offset_t gauge_tlmm;
++/* One software I2C engine, several buses (pins switched per transfer): one user at a time. */
++static IOLock *gauge_lock;
++#define GAUGE_MAP_SIZE  0x30000u	/* pins 0..47: gauge 0/1, charger 4/5, camera CCI1 41/42 */
++static bool gauge_stuck;
++
++static void
++gauge_wr(uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(gauge_tlmm + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static uint32_t
++gauge_rd(uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(gauge_tlmm + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++sda(bool hi)
++{
++	gauge_wr(GAUGE_CFG(GAUGE_SDA), hi ? GAUGE_RELEASE : GAUGE_LOW);
++}
++
++static void
++scl(bool hi)
++{
++	gauge_wr(GAUGE_CFG(GAUGE_SCL), hi ? GAUGE_RELEASE : GAUGE_LOW);
++}
++
++static bool
++sda_get(void)
++{
++	return (gauge_rd(GAUGE_IO(GAUGE_SDA)) & 1u) != 0;
++}
++
++/* Release SCL and honour clock stretching (the bq27z561 stretches), ~2 ms. */
++static void
++scl_rise(void)
++{
++	scl(true);
++	for (unsigned i = 0; i < 2000; ++i) {
++		if (gauge_rd(GAUGE_IO(GAUGE_SCL)) & 1u) {
++			return;
++		}
++		delay(1);
++	}
++	gauge_stuck = true;
++}
++
++static void
++start(void)
++{
++	sda(true);
++	delay(GAUGE_US);
++	scl_rise();
++	delay(GAUGE_US);
++	sda(false);
++	delay(GAUGE_US);
++	scl(false);
++	delay(GAUGE_US);
++}
++
++static void
++stop(void)
++{
++	sda(false);
++	delay(GAUGE_US);
++	scl_rise();
++	delay(GAUGE_US);
++	sda(true);
++	delay(GAUGE_US);
++}
++
++static bool
++wbyte(uint8_t b)
++{
++	for (int i = 7; i >= 0; --i) {
++		sda(((b >> i) & 1) != 0);
++		delay(GAUGE_US);
++		scl_rise();
++		delay(GAUGE_US);
++		scl(false);
++		delay(GAUGE_US);
++	}
++	sda(true);
++	delay(GAUGE_US);
++	scl_rise();
++	delay(GAUGE_US);
++	bool ack = !sda_get();
++	scl(false);
++	delay(GAUGE_US);
++	return ack;
++}
++
++static uint8_t
++rbyte(bool ack)
++{
++	uint8_t v = 0;
++	sda(true);
++	for (unsigned i = 0; i < 8; ++i) {
++		delay(GAUGE_US);
++		scl_rise();
++		delay(GAUGE_US);
++		v = (uint8_t)(((unsigned)v << 1) | (sda_get() ? 1u : 0u));
++		scl(false);
++	}
++	delay(GAUGE_US);
++	sda(!ack);
++	delay(GAUGE_US);
++	scl_rise();
++	delay(GAUGE_US);
++	scl(false);
++	delay(GAUGE_US);
++	sda(true);
++	return v;
++}
++
++/* A slave stopped mid-byte can hold SDA low: clock up to 9 bits, then STOP. */
++static void
++recover(void)
++{
++	sda(true);
++	for (unsigned i = 0; i < 9; ++i) {
++		scl(false);
++		delay(GAUGE_US);
++		scl_rise();
++		delay(GAUGE_US);
++		if (sda_get()) {
++			break;
++		}
++	}
++	stop();
++}
++
++int
++veux_gauge_init(void)
++{
++	if (!gauge_tlmm) {
++		gauge_tlmm = ml_io_map(GAUGE_TLMM_PA, GAUGE_MAP_SIZE);
++		gauge_lock = IOLockAlloc();
++		if (!gauge_tlmm) {
++			return ENOMEM;
++		}
++	}
++	gauge_wr(GAUGE_IO(GAUGE_SDA), 0);
++	gauge_wr(GAUGE_IO(GAUGE_SCL), 0);
++	sda(true);
++	scl(true);
++	delay(50);
++	printf("VEUX GAUGE: bus sda=%u scl=%u\n",
++	    gauge_rd(GAUGE_IO(GAUGE_SDA)) & 1u, gauge_rd(GAUGE_IO(GAUGE_SCL)) & 1u);
++	gauge_stuck = false;
++	recover();
++	return 0;
++}
++
++/* bq27z561 standard command: little-endian 16-bit word. */
++static int
++gauge_read_unlocked(uint8_t cmd, uint16_t *out)
++{
++	if (!gauge_tlmm) {
++		return ENXIO;
++	}
++	int err = 0;
++	uint8_t lo = 0, hi = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(GAUGE_ADDR << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(cmd)) {
++		err = EIO;
++	} else {
++		start(); /* repeated START */
++		if (!wbyte((uint8_t)((GAUGE_ADDR << 1) | 1u))) {
++			err = EIO;
++		} else {
++			lo = rbyte(true);
++			hi = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	if (!err) {
++		*out = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
++	}
++	return err;
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/* bq25890 register read (one byte), on the charger's bus; the gauge's pins are restored after. */
++static int
++charger_read_unlocked(uint8_t reg, uint8_t *out)
++{
++	static bool ready;
++	if (!gauge_tlmm) {
++		return ENXIO;
++	}
++	gauge_sda_pin = CHARGER_SDA;
++	gauge_scl_pin = CHARGER_SCL;
++	if (!ready) {
++		gauge_wr(GAUGE_IO(GAUGE_SDA), 0);
++		gauge_wr(GAUGE_IO(GAUGE_SCL), 0);
++		sda(true);
++		scl(true);
++		delay(50);
++		printf("VEUX CHARGER: bus sda=%u scl=%u\n",
++		    gauge_rd(GAUGE_IO(GAUGE_SDA)) & 1u, gauge_rd(GAUGE_IO(GAUGE_SCL)) & 1u);
++		gauge_stuck = false;
++		recover();
++		ready = true;
++	}
++	int err = 0;
++	uint8_t v = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(CHARGER_ADDR << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)((CHARGER_ADDR << 1) | 1u))) {
++			err = EIO;
++		} else {
++			v = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	gauge_sda_pin = 0;
++	gauge_scl_pin = 1;
++	if (!err) {
++		*out = v;
++	}
++	return err;
++}
++
++/* bq25890 register write (one byte), same bus handling as charger_read_unlocked. */
++static int
++charger_write_unlocked(uint8_t reg, uint8_t val)
++{
++	uint8_t dummy;
++	int err = charger_read_unlocked(reg, &dummy);	/* bus set up and checked once */
++	if (err) {
++		return err;
++	}
++	gauge_sda_pin = CHARGER_SDA;
++	gauge_scl_pin = CHARGER_SCL;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(CHARGER_ADDR << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg) || !wbyte(val)) {
++		err = EIO;
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	gauge_sda_pin = 0;
++	gauge_scl_pin = 1;
++	return err;
++}
++
++int
++veux_charger_write(uint8_t reg, uint8_t val)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = charger_write_unlocked(reg, val);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++int
++veux_gauge_read(uint8_t cmd, uint16_t *out)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = gauge_read_unlocked(cmd, out);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++int
++veux_charger_read(uint8_t reg, uint8_t *out)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = charger_read_unlocked(reg, out);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++static void
++bus_select(uint32_t sda_pin, uint32_t scl_pin)
++{
++	gauge_sda_pin = sda_pin;
++	gauge_scl_pin = scl_pin;
++	gauge_wr(GAUGE_IO(GAUGE_SDA), 0);
++	gauge_wr(GAUGE_IO(GAUGE_SCL), 0);
++	sda(true);
++	scl(true);
++	delay(50);
++	gauge_stuck = false;
++	recover();
++}
++
++static void
++bus_restore(void)
++{
++	gauge_sda_pin = 0;
++	gauge_scl_pin = 1;
++}
++
++/*
++ * For a driver with its own software I2C on a bus this one also uses (the vibration motor's AW8624
++ * shares the gauge's GPIO 0/1: k45 on the phone, "bq27z561 read error" while it buzzed): hold the
++ * gauge's lock around each transfer. No-op before veux_gauge_init made the lock.
++ */
++void
++veux_i2c_bus_lock(void)
++{
++	if (gauge_lock) {
++		IOLockLock(gauge_lock);
++	}
++}
++
++void
++veux_i2c_bus_unlock(void)
++{
++	if (gauge_lock) {
++		IOLockUnlock(gauge_lock);
++	}
++}
++
++/*
++ * One 16-bit register (high byte first) of the chip at addr on the bus sda_pin/scl_pin: a pointer
++ * write, a repeated START, two bytes read. Under the gauge's lock, so it never meets the gauge's or
++ * the charger's reads on a shared bus (the speaker amplifiers share the charger's, GPIO 4/5).
++ */
++int
++veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	uint8_t hi = 0, lo = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)((addr << 1) | 1u))) {
++			err = EIO;
++		} else {
++			hi = rbyte(true);
++			lo = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (!err) {
++		*val = (uint16_t)(hi << 8 | lo);
++	}
++	return err;
++}
++
++/*
++ * Addresses 0x08..0x77 that acknowledge an address-only write (nothing is written).
++ * Leaves the two pins as GPIO inputs with pull-up. Returns how many were found, or
++ * -1 if the bus was held low.
++ */
++int
++veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return -1;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	uint32_t idle = (gauge_rd(GAUGE_IO(GAUGE_SDA)) & 1u) | ((gauge_rd(GAUGE_IO(GAUGE_SCL)) & 1u) << 1);
++	int n = 0;
++	if (idle == 3) {
++		for (uint8_t a = 0x08; a <= 0x77; a++) {
++			gauge_stuck = false;
++			start();
++			bool ack = wbyte((uint8_t)(a << 1));
++			stop();
++			if (gauge_stuck) {
++				recover();
++				n = -1;
++				break;
++			}
++			if (ack && (unsigned)n < max) {
++				found[n++] = a;
++			}
++		}
++	} else {
++		n = -1;
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (n < 0) {
++		printf("VEUX I2C: bus %u/%u not idle (sda=%u scl=%u)\n", sda_pin, scl_pin, idle & 1u, idle >> 1);
++	}
++	return n;
++}
++
++/* One register byte from a device on the bus at sda_pin/scl_pin (write reg, repeated start, read). */
++int
++veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	uint8_t v = 0;
++	start();
++	if (!wbyte((uint8_t)((unsigned)addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)(((unsigned)addr << 1) | 1u))) {
++			err = EIO;
++		} else {
++			v = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (!err) {
++		*out = v;
++	}
++	return err;
++}
++
++/* Write one register byte to a device on the bus at sda_pin/scl_pin. */
++int
++veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	start();
++	if (!wbyte((uint8_t)((unsigned)addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg) || !wbyte(val)) {
++		err = EIO;
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_thermal.c
+@@ -0,0 +1,442 @@
++/*
++ * Redmi Note 11 Pro 5G (veux) temperatures, read-only: the SoC's two TSENS blocks
++ * (vendor DT tsens@4410000 / tsens@4412000, TM registers at +0x1000). As Linux
++ * tsens-v2: TM_Sn_STATUS at 0xa0 + 4 * n, bits 11:0 the last reading in tenths of
++ * a degree C (signed), bit 21 valid. Sensor names from the vendor thermal zones.
++ * Logged 60 s after start, then every 10 minutes (every minute with veuxverbose=1).
++ * veux_thermal_max() gives the hottest valid CPU/GPU reading, for other drivers.
++ *
++ * CPU frequency (09/12/2026): the two EPSS frequency domains (vendor DT cpufreq-hw,
++ * 0xfd91000 = cpu0-5 A55, 0xfd92000 = cpu6-7 A78; layout as Linux qcom-cpufreq-hw.c
++ * epss_soc_data: domain state 0x20 (bits 7:0 current L value), DCVS ctrl 0xb0 (bit 0
++ * per-core votes), frequency table 0x100 + 4 * i (bits 31:30 source, 7:0 L value,
++ * 18:16 core count, 1 = turbo row), perf-state vote 0x320 (+ 4 * core). MHz = L * 19.2.
++ * Always: the table and the current state are logged with the temperatures.
++ * veuxcpufreq=1: vote the top non-turbo row of each domain; every 5 s the hottest CPU
++ * sensor is checked: from 75 C down to the middle row, from 85 C to row 0, back up
++ * under 65 C. The hardware still applies its own limits (LMh).
++ *
++ * (step 28) veuxcpufreq=2, the default: the clock follows the load, as the Pixel 3 port's governor (0200). Every
++ * 20 ms (100 ms with the display off) each core's idle time (recount) gives its busy share; per domain the busiest
++ * core: the lowest row at or above now * busy / 80 %; from 90 % busy at least the middle row, the top if already
++ * there. Up at once, down after 60 ms of lower wants. A touch holds the top row for 1 s. With the display
++ * off the big cores stay at or below the middle row and touches give no boost. The temperature limits above cap it.
++ * veuxcpufreq=1: always the top row (the old default); 0: the bootloader's speeds.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++extern int veux_verbose(void);
++void veux_thermal_init(void);
++int veux_thermal_max(void);
++
++static const struct {
++	uint8_t block, sensor;
++	const char *name;
++} therm_sensors[] = {
++	{0, 1, "cpu0"}, {0, 2, "cpu1"}, {0, 3, "cpu2"}, {0, 4, "cpu3"}, {0, 5, "cpu4"}, {0, 6, "cpu5"},
++	{0, 9, "cpu6"}, {0, 10, "cpu7"}, {0, 11, "cpu8"}, {0, 12, "cpu9"}, {0, 7, "cpuss0"}, {0, 8, "cpuss1"},
++	{0, 13, "gpu0"}, {0, 14, "gpu1"}, {0, 0, "mapss0"},
++	{1, 0, "mapss1"}, {1, 1, "wlan"}, {1, 2, "audio"}, {1, 3, "ddr"}, {1, 4, "hvx"}, {1, 5, "camera"},
++	{1, 6, "mdm0"}, {1, 7, "mdm1"}, {1, 8, "mdmvec"}, {1, 9, "mdmscl"}, {1, 10, "video"},
++};
++static const uint32_t therm_tm_pa[2] = {0x04411000u, 0x04413000u};
++static vm_offset_t therm_tm[2];
++static volatile int therm_max = -1000;
++
++static const uint32_t freq_pa[2] = {0x0fd91000u, 0x0fd92000u};
++static const unsigned freq_cores[2] = {6, 2};
++static vm_offset_t freq_base[2];
++static unsigned freq_top[2], freq_mid[2], freq_vote[2] = {~0u, ~0u};
++static int freq_mode = 2;	/* veuxcpufreq=0: the bootloader's speeds; 1: always the top row; 2: follow the load */
++static unsigned freq_cap[2] = {~0u, ~0u};	/* the temperature limit, a row */
++static unsigned freq_mhz[2][12];
++
++#define FREQ_RD(d, o) (*(volatile uint32_t *)(freq_base[d] + (o)))
++
++static void
++freq_log(void)
++{
++	for (unsigned d = 0; d < 2; d++) {
++		if (!freq_base[d]) {
++			continue;
++		}
++		char line[400];
++		unsigned n = 0;
++		for (unsigned i = 0; i < 12; i++) {
++			uint32_t r = FREQ_RD(d, 0x100u + 4u * i);
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %u%s", (r & 0xffu) * 192u / 10u,
++			    ((r >> 16) & 7u) == 1u ? "t" : "");
++		}
++		uint32_t st = FREQ_RD(d, 0x20);
++		printf("VEUX CPUFREQ: domain%u now %u MHz (state %#x, vote %u, dcvs %#x, enable %#x) table MHz:%s\n", d,
++		    (st & 0xffu) * 192u / 10u, st, FREQ_RD(d, 0x320), FREQ_RD(d, 0xb0), FREQ_RD(d, 0x0), line);
++	}
++}
++
++static unsigned freq_changes[2];
++
++static void
++freq_set_quiet(unsigned d, unsigned row, bool quiet)
++{
++	if (!freq_base[d] || row == freq_vote[d]) {
++		return;
++	}
++	unsigned cores = (FREQ_RD(d, 0xb0) & 1u) ? freq_cores[d] : 1u;
++	for (unsigned c = 0; c < cores; c++) {
++		*(volatile uint32_t *)(freq_base[d] + 0x320u + 4u * c) = row;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	freq_vote[d] = row;
++	freq_changes[d]++;
++	if (!quiet) {
++		printf("VEUX CPUFREQ: domain%u vote row %u (%u MHz)\n", d, row,
++		    (FREQ_RD(d, 0x100u + 4u * row) & 0xffu) * 192u / 10u);
++	}
++}
++
++static void
++freq_set(unsigned d, unsigned row)
++{
++	freq_set_quiet(d, row, false);
++}
++
++static void
++freq_init(void)
++{
++	for (unsigned d = 0; d < 2; d++) {
++		freq_base[d] = ml_io_map(freq_pa[d], 0x1000);
++		if (!freq_base[d]) {
++			continue;
++		}
++		/* Top row: last row before the table repeats, skipping turbo rows. */
++		uint32_t prev = 0;
++		for (unsigned i = 0; i < 12; i++) {
++			uint32_t r = FREQ_RD(d, 0x100u + 4u * i);
++			uint32_t l = r & 0xffu;
++			if (l == 0 || (i > 0 && l == prev)) {
++				break;
++			}
++			if (((r >> 16) & 7u) != 1u && (r >> 30) != 0) {
++				freq_top[d] = i;
++			}
++			prev = l;
++		}
++		freq_mid[d] = freq_top[d] / 2u;
++		for (unsigned i = 0; i < 12; i++) {
++			freq_mhz[d][i] = (FREQ_RD(d, 0x100u + 4u * i) & 0xffu) * 192u / 10u;
++		}
++		freq_cap[d] = freq_top[d];
++	}
++	(void)PE_parse_boot_argn("veuxcpufreq", &freq_mode, sizeof(freq_mode));
++	freq_log();
++}
++
++static void
++freq_thermal(void)
++{
++	if (freq_mode == 2) {
++		int t = therm_max;
++		for (unsigned d = 0; d < 2; d++) {
++			unsigned cap = freq_cap[d];
++			if (t >= 850) {
++				cap = 0;
++			} else if (t >= 750) {
++				cap = freq_mid[d] < cap ? freq_mid[d] : cap;
++			} else if (t < 650) {
++				cap = freq_top[d];
++			}
++			if (cap != freq_cap[d]) {
++				printf("VEUX CPUFREQ: domain%u limit row %u (%u MHz) at %d.%d C\n", d, cap, freq_mhz[d][cap],
++				    t / 10, (t < 0 ? -t : t) % 10);
++				freq_cap[d] = cap;
++			}
++		}
++		return;
++	}
++	if (freq_mode != 1) {
++		return;
++	}
++	int t = therm_max;
++	if (t <= -1000) {
++		return;	/* no CPU temperature: do not raise anything */
++	}
++	for (unsigned d = 0; d < 2; d++) {
++		unsigned row = freq_vote[d];
++		if (t >= 850) {
++			row = 0;
++		} else if (t >= 750) {
++			row = freq_mid[d] < row ? freq_mid[d] : row;
++		} else if (t < 650 || row == ~0u) {
++			row = freq_top[d];
++		}
++		freq_set(d, row);
++	}
++}
++
++/* ---- step 28: the load governor ---- */
++extern uint64_t veux_cpu_idle_abs(int cpu);	/* osfmk/kern/recount.c */
++void veux_cpu_input(void);
++void veux_cpu_display(int off);
++extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++
++static struct {
++	uint64_t idle_prev[8], t_prev, down_since[2], input_t;
++	unsigned hold[2];
++	volatile int display_off;
++	uint64_t busy_acc[2], core_acc[8], ticks, row_ticks[2][12];
++} gov;
++
++void
++veux_cpu_input(void)
++{
++	if (!gov.display_off) {
++		__atomic_store_n(&gov.input_t, mach_absolute_time(), __ATOMIC_RELEASE);
++	}
++}
++
++void
++veux_cpu_display(int off)
++{
++	gov.display_off = off;
++}
++
++int veux_display_is_off(void);
++int
++veux_display_is_off(void)
++{
++	return gov.display_off;
++}
++
++static unsigned
++gov_row_at(unsigned d, unsigned mhz, unsigned top)
++{
++	for (unsigned i = 0; i < top; i++) {
++		if (freq_mhz[d][i] >= mhz) {
++			return i;
++		}
++	}
++	return top;
++}
++
++static void
++gov_tick(void)
++{
++	uint64_t now = mach_absolute_time(), dt = now - gov.t_prev, ns;
++	unsigned busy[2] = {0, 0};
++	for (unsigned c = 0; c < 8; c++) {
++		uint64_t idle = veux_cpu_idle_abs((int)c);
++		if (idle == ~0ULL) {
++			continue;
++		}
++		uint64_t di = idle > gov.idle_prev[c] ? idle - gov.idle_prev[c] : 0;
++		gov.idle_prev[c] = idle;
++		unsigned b = (gov.t_prev && dt && di < dt) ? (unsigned)((dt - di) * 100 / dt) : 0;
++		gov.core_acc[c] += b;
++		unsigned d = c < freq_cores[0] ? 0 : 1;
++		if (b > busy[d]) {
++			busy[d] = b;
++		}
++	}
++	bool first = gov.t_prev == 0;
++	gov.t_prev = now;
++	if (first) {
++		return;
++	}
++	absolutetime_to_nanoseconds(now - __atomic_load_n(&gov.input_t, __ATOMIC_ACQUIRE), &ns);
++	bool boosted = gov.input_t != 0 && !gov.display_off && ns < 1000ull * NSEC_PER_MSEC;
++	gov.ticks++;
++	for (unsigned d = 0; d < 2; d++) {
++		if (!freq_base[d]) {
++			continue;
++		}
++		unsigned cur = freq_vote[d] > freq_top[d] ? freq_top[d] : freq_vote[d];
++		unsigned top = freq_cap[d] < freq_top[d] ? freq_cap[d] : freq_top[d];
++		if (gov.display_off && d == 1 && top > freq_mid[d]) {
++			top = freq_mid[d];
++		}
++		gov.busy_acc[d] += busy[d];
++		gov.row_ticks[d][cur]++;
++		unsigned want = gov_row_at(d, freq_mhz[d][cur] * busy[d] / 80u, top);
++		if (busy[d] >= 90) {
++			unsigned j = cur >= freq_mid[d] ? top : freq_mid[d];
++			want = want < j ? j : want;
++		}
++		if (boosted && want < top) {
++			want = top;     /* while touched: the top row, for smooth scrolling and animations */
++		}
++		want = want > top ? top : want;
++		if (want > cur || cur > top || freq_vote[d] > freq_top[d]) {
++			gov.down_since[d] = 0;
++			freq_set_quiet(d, want, true);
++		} else if (want == cur) {
++			gov.down_since[d] = 0;
++		} else if (gov.down_since[d] == 0) {
++			gov.down_since[d] = now;
++			gov.hold[d] = want;
++		} else {
++			gov.hold[d] = want > gov.hold[d] ? want : gov.hold[d];
++			absolutetime_to_nanoseconds(now - gov.down_since[d], &ns);
++			if (ns >= 60ull * NSEC_PER_MSEC) {
++				gov.down_since[d] = 0;
++				freq_set_quiet(d, gov.hold[d], true);
++			}
++		}
++	}
++}
++
++/* one line with the temperatures: average busy and time per row since the last line */
++static void
++gov_log(void)
++{
++	if (freq_mode != 2 || gov.ticks == 0) {
++		return;
++	}
++	for (unsigned d = 0; d < 2; d++) {
++		char line[300];
++		unsigned n = 0;
++		for (unsigned i = 0; i <= freq_top[d]; i++) {
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %u:%llu%%", freq_mhz[d][i],
++			    gov.row_ticks[d][i] * 100 / gov.ticks);
++			gov.row_ticks[d][i] = 0;
++		}
++		printf("VEUX CPUFREQ: domain%u governor: busiest core avg %llu%%, %u changes, time per MHz:%s\n", d,
++		    gov.busy_acc[d] / gov.ticks, freq_changes[d], line);
++		gov.busy_acc[d] = 0;
++		freq_changes[d] = 0;
++	}
++	printf("VEUX CPUFREQ: per core busy %%: %llu %llu %llu %llu %llu %llu %llu %llu%s\n",
++	    gov.core_acc[0] / gov.ticks, gov.core_acc[1] / gov.ticks, gov.core_acc[2] / gov.ticks,
++	    gov.core_acc[3] / gov.ticks, gov.core_acc[4] / gov.ticks, gov.core_acc[5] / gov.ticks,
++	    gov.core_acc[6] / gov.ticks, gov.core_acc[7] / gov.ticks, gov.display_off ? " (display off)" : "");
++	bzero(gov.core_acc, sizeof(gov.core_acc));
++	gov.ticks = 0;
++}
++
++static void
++gov_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		gov_tick();
++		IOSleep(gov.display_off ? 100 : 20);
++	}
++}
++
++static bool
++therm_read(unsigned i, int *deci)
++{
++	vm_offset_t b = therm_tm[therm_sensors[i].block];
++	if (!b) {
++		return false;
++	}
++	uint32_t v = *(volatile uint32_t *)(b + 0xa0u + 4u * therm_sensors[i].sensor);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	if (!(v & (1u << 21))) {
++		return false;
++	}
++	int t = (int)(v & 0xfffu);
++	if (t & 0x800) {
++		t -= 0x1000;
++	}
++	*deci = t;
++	return true;
++}
++
++static void
++therm_log(void)
++{
++	char line[512];
++	unsigned n = 0;
++	int max = -1000;
++	for (unsigned i = 0; i < sizeof(therm_sensors) / sizeof(therm_sensors[0]); i++) {
++		int t;
++		if (!therm_read(i, &t)) {
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=--", therm_sensors[i].name);
++			continue;
++		}
++		int a = t < 0 ? -t : t;
++		n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=%s%d.%d", therm_sensors[i].name, t < 0 ? "-" : "",
++		    a / 10, a % 10);
++		if (therm_sensors[i].block == 0 && t > max) {
++			max = t;
++		}
++	}
++	therm_max = max;
++	printf("VEUX TEMP:%s\n", line);
++	freq_log();
++	gov_log();
++}
++
++static void
++therm_update_max(void)
++{
++	int max = -1000;
++	for (unsigned i = 0; i < sizeof(therm_sensors) / sizeof(therm_sensors[0]); i++) {
++		int t;
++		if (therm_sensors[i].block == 0 && therm_read(i, &t) && t > max) {
++			max = t;
++		}
++	}
++	therm_max = max;
++}
++
++int
++veux_thermal_max(void)
++{
++	return therm_max;
++}
++
++static void
++veux_thermal_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	unsigned tick = 0, every = 0;
++	IOSleep(60000);
++	for (;;) {
++		every = veux_verbose() ? 12u : 120u;
++		if (tick % every == 0) {
++			therm_log();
++		} else {
++			therm_update_max();
++		}
++		freq_thermal();
++		tick++;
++		IOSleep(5000);
++	}
++}
++
++void
++veux_thermal_init(void)
++{
++	for (unsigned b = 0; b < 2; b++) {
++		therm_tm[b] = ml_io_map(therm_tm_pa[b], 0x1000);
++	}
++	if (!therm_tm[0] && !therm_tm[1]) {
++		printf("VEUX TEMP: mapping failed\n");
++		return;
++	}
++	freq_init();
++	therm_update_max();
++	freq_thermal();
++	therm_log();
++	thread_t t;
++	if (kernel_thread_start(veux_thermal_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++	if (freq_mode == 2 && kernel_thread_start(gov_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		printf("VEUX CPUFREQ: governor on (veuxcpufreq=2): the clock follows the load\n");
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_torch.c b/bsd/dev/veux_torch.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_torch.c
+@@ -0,0 +1,263 @@
++/*
++ * Redmi Note 11 Pro 5G (veux) rear flash LED.
++ * Vendor DT led_flash_rear: qcom,camera-flash with flash-type 1, which in Xiaomi's
++ * camera driver (cam_sensor_cmn_header.h) is CAMERA_FLASH_DEVICE_TYPE_I2C, on CCI
++ * master 1 (pins gpio41/gpio42, cci1_active), with TLMM GPIO 50 and 134 as extra
++ * lines. Step 1 drove each GPIO high alone: nothing lit (09/12/2026).
++ * Step 2 found the CCI1 lines both low. The vendor DT names GPIO 134 CAM_VIO for the
++ * CCI1 cameras: the switch for their 1.8 V I/O supply, which the bus pull-ups need.
++ * GPIO 134 reads cfg 0x801: bit 11 is "egpio present", and as Linux pinctrl-msm.c the
++ * AP drives such a pin only after setting bit 12 ("egpio enable", claim the pin), which
++ * steps 1 and 2 did not do.
++ * Step 3, with boot-arg veuxtorch=1, 30 s after start, read-only on the bus: claim and
++ * raise GPIO 134 (I/O supply), wait 20 ms, scan CCI1 (address-only writes) and dump
++ * registers 0x00..0x0f of whatever answers; then the same with GPIO 50 high as well.
++ * Both pins are put back as they were.
++ * Step 3 on the phone (09/12/2026): with GPIO 134 up, four devices answered on
++ * sda=41 scl=42: 0x50-0x52 (camera module EEPROMs) and 0x64 with register 0x06 = 0x01.
++ * The phone's vendor partition has flash drivers for KTD2691, LM36011 and LM3644;
++ * 0x64 and device ID 0x01 match TI LM36011 (0x01 enable: bits 1:0 mode, 0 standby,
++ * 2 torch, 3 flash; 0x04 torch brightness, 7 bits; 0x05 flags).
++ * Step 4, veuxtorch=1: 30 s after start, the torch at low current for 3 s:
++ * VIO on, 0x04 = 0x10, 0x01 = 0x02, then 0x01 = 0x00, VIO back. veuxtorch=2: scan only.
++ * Step 4 on the phone (09/12/2026): the torch lit for 3 s, no errors, flags 0.
++ *
++ * Use: Volume up + Volume down pressed together toggles the torch (veux_keys.c calls
++ * veux_torch_toggle). iOS's own torch button needs its camera stack (not present), and
++ * Control Center does not show it. Brightness: boot-arg veuxtorchlevel (1..127, LM36011
++ * torch code, about 2.8 mA per step; default 0x30). The I/O supply (GPIO 134) stays on
++ * while the torch is on.
++ *
++ * For iOS: sysctl kern.veux_torch, writable by any process: 0 = off, 1..1000 = on at that
++ * share of the torch level (iOS's own scale for the flashlight is 0.0 to 1.0, so a user
++ * space part writes level * 1000), reading gives the current value. Control Center's
++ * flashlight reaches it through mediaserverd, which needs a library of ours there.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++void veux_torch_init(void);
++
++#define TORCH_TLMM_PA   0x00500000u	/* TLMM tile, pin n at 0x1000 * n: cfg +0, io +4 */
++#define TORCH_OUT_HIGH  0x200u		/* function 0 (GPIO), no pull, 2 mA, output enabled */
++#define TLMM_EGPIO_PRESENT 0x800u
++#define TLMM_EGPIO_ENABLE  0x1000u	/* the AP owns the pin (Linux pinctrl-msm egpio_enable) */
++
++static const uint32_t torch_pins[] = {50, 134};
++static vm_offset_t torch_map[2];
++static int torch_mode;
++
++static void
++torch_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static uint32_t
++torch_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++torch_sleep_ms(unsigned ms)
++{
++	IOSleep(ms);
++}
++
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
++int veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val);
++#define LM36011_ADDR 0x64u
++
++static void
++torch_scan(const char *when)
++{
++	static const uint32_t buses[2][2] = {{41, 42}, {42, 41}};
++	for (unsigned b = 0; b < 2; b++) {
++		uint8_t found[16];
++		int n = veux_i2c_scan(buses[b][0], buses[b][1], found, 16);
++		printf("VEUX TORCH: %s, sda=%u scl=%u: %d device(s)\n", when, buses[b][0], buses[b][1], n);
++		for (int i = 0; i < n; i++) {
++			char line[96];
++			unsigned len = 0;
++			for (uint8_t r = 0; r < 16; r++) {
++				uint8_t v = 0;
++				len += (unsigned)snprintf(line + len, sizeof(line) - len, veux_i2c_read(buses[b][0], buses[b][1],
++				    found[i], r, &v) == 0 ? " %02x" : " --", v);
++			}
++			printf("VEUX TORCH:   addr %#x regs 0..f:%s\n", found[i], line);
++		}
++		if (n > 0) {
++			return;
++		}
++	}
++}
++
++static void
++torch_pin_high(unsigned i, uint32_t *cfg, uint32_t *io)
++{
++	vm_offset_t b = torch_map[i];
++	*cfg = torch_rd(b, 0);
++	*io = torch_rd(b, 4);
++	uint32_t on = TORCH_OUT_HIGH | (*cfg & TLMM_EGPIO_PRESENT);
++	if (*cfg & TLMM_EGPIO_PRESENT) {
++		on |= TLMM_EGPIO_ENABLE;
++	}
++	torch_wr(b, 4, *io | 2u);
++	torch_wr(b, 0, on);
++	printf("VEUX TORCH: gpio%u high: cfg=%#x io=%#x\n", torch_pins[i], torch_rd(b, 0), torch_rd(b, 4));
++}
++
++static void
++torch_pin_restore(unsigned i, uint32_t cfg, uint32_t io)
++{
++	vm_offset_t b = torch_map[i];
++	torch_wr(b, 4, io & ~2u);
++	torch_wr(b, 0, cfg);
++	torch_wr(b, 4, io);
++}
++
++static bool torch_lit;
++static uint32_t torch_vio_cfg, torch_vio_io;
++void veux_torch_toggle(void);
++
++static int torch_share;		/* last value set: 0 off, 1..1000 */
++
++/* share 0 = off; 1..1000 = on at share/1000 of the configured level (at least code 1). */
++static int
++veux_torch_set(int share)
++{
++	if (!torch_map[0] || !torch_map[1]) {
++		return ENXIO;
++	}
++	if (share <= 0) {
++		if (torch_lit) {
++			int e = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x00);
++			torch_pin_restore(1, torch_vio_cfg, torch_vio_io);
++			torch_lit = false;
++			printf("VEUX TORCH: off (error %d)\n", e);
++		}
++		torch_share = 0;
++		return 0;
++	}
++	if (share > 1000) {
++		share = 1000;
++	}
++	int max = 0x30;
++	(void)PE_parse_boot_argn("veuxtorchlevel", &max, sizeof(max));
++	if (max < 1 || max > 127) {
++		max = 0x30;
++	}
++	int level = (max * share + 999) / 1000;
++	if (!torch_lit) {
++		torch_pin_high(1, &torch_vio_cfg, &torch_vio_io);
++		torch_sleep_ms(20);
++	}
++	int e1 = veux_i2c_write(41, 42, LM36011_ADDR, 0x04, (uint8_t)level);
++	int e2 = torch_lit ? 0 : veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x02);
++	bool was = torch_lit;
++	torch_lit = (e1 == 0 && e2 == 0) || was;
++	printf("VEUX TORCH: on, level %#x of %#x (errors %d %d)\n", level, max, e1, e2);
++	if (!torch_lit) {
++		torch_pin_restore(1, torch_vio_cfg, torch_vio_io);
++		return EIO;
++	}
++	torch_share = share;
++	return 0;
++}
++
++void
++veux_torch_toggle(void)
++{
++	(void)veux_torch_set(torch_lit ? 0 : 1000);
++}
++
++static int
++veux_torch_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int v = torch_lit ? torch_share : 0;
++	int changed = 0;
++	int error = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	return veux_torch_set(v);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, veux_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, veux_torch_sysctl, "I", "veux torch: 0 off, 1..1000 on at that share of veuxtorchlevel");
++
++static void
++veux_torch_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	torch_sleep_ms(30000);
++	for (uint32_t pin = 41; pin <= 42; pin++) {
++		vm_offset_t b = ml_io_map(TORCH_TLMM_PA + 0x1000u * pin, 0x1000);
++		if (b) {
++			printf("VEUX TORCH: gpio%u (CCI1) cfg=%#x io=%#x\n", pin, torch_rd(b, 0), torch_rd(b, 4));
++		}
++	}
++	uint32_t vio_cfg, vio_io, en_cfg, en_io;
++	torch_pin_high(1, &vio_cfg, &vio_io);	/* GPIO 134, CAM_VIO */
++	torch_sleep_ms(20);
++	if (torch_mode == 2) {
++		torch_scan("vio on");
++		torch_pin_high(0, &en_cfg, &en_io);	/* GPIO 50 */
++		torch_sleep_ms(5);
++		torch_scan("vio on, gpio50 high");
++		torch_pin_restore(0, en_cfg, en_io);
++	} else {
++		uint8_t id = 0, flags = 0;
++		int e1 = veux_i2c_read(41, 42, LM36011_ADDR, 0x06, &id);
++		int e2 = veux_i2c_write(41, 42, LM36011_ADDR, 0x04, 0x10);
++		int e3 = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x02);
++		printf("VEUX TORCH: lm36011 id=%#x torch on (errors %d %d %d)\n", id, e1, e2, e3);
++		torch_sleep_ms(3000);
++		int e4 = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x00);
++		(void)veux_i2c_read(41, 42, LM36011_ADDR, 0x05, &flags);
++		printf("VEUX TORCH: torch off (error %d) flags=%#x\n", e4, flags);
++	}
++	torch_pin_restore(1, vio_cfg, vio_io);
++	printf("VEUX TORCH: scan done\n");
++}
++
++void
++veux_torch_init(void)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		torch_map[i] = ml_io_map(TORCH_TLMM_PA + 0x1000u * torch_pins[i], 0x1000);
++		if (!torch_map[i]) {
++			printf("VEUX TORCH: mapping gpio%u failed\n", torch_pins[i]);
++			return;
++		}
++		uint32_t cfg = torch_rd(torch_map[i], 0), io = torch_rd(torch_map[i], 4);
++		printf("VEUX TORCH: gpio%u cfg=%#x (func %u, %s) io=%#x\n", torch_pins[i], cfg, (cfg >> 2) & 0xfu,
++		    (cfg & 0x200u) ? "output" : "input", io);
++	}
++	int on = 0;
++	thread_t t;
++	if (PE_parse_boot_argn("veuxtorch", &on, sizeof(on)) && on && (torch_mode = on) &&
++	    kernel_thread_start(veux_torch_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		printf("VEUX TORCH: test %d in 30 s\n", torch_mode);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/iokit/Kernel/arm/VeuxBattery.cpp b/iokit/Kernel/arm/VeuxBattery.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxBattery.cpp
+@@ -0,0 +1,540 @@
++/*
++ * Built-in iOS battery service. veuxbattery=2 (default): read-only polling of
++ * the bq27z561 fuel gauge (bsd/dev/veux_gauge.c) every second (boot-arg veuxbattery_secs): its own
++ * state of charge, voltage, current, temperature and status. veuxbattery=0:
++ * static 100%, AC, not charging (also the fallback when the gauge does not
++ * answer). veuxbattery=1: the older read-only PMIC polling; voltage-derived
++ * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
++ * The register set is predecessor-PM6150L-derived and unverified on veux's
++ * PM6125 (the real gauge is an I2C bq27z561: future work). See report.md.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
++#include <IOKit/IOLib.h>
++#include <sys/errno.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <pexpert/pexpert.h>
++/* bsd/dev/veux_spmi.c */
++extern "C" int veux_spmi_init(void);
++extern "C" int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* bsd/dev/veux_gauge.c */
++extern "C" int veux_gauge_init(void);
++extern "C" int veux_gauge_read(uint8_t cmd, uint16_t *out);
++extern "C" int veux_charger_read(uint8_t reg, uint8_t *out);
++extern "C" int veux_charger_write(uint8_t reg, uint8_t val);
++
++/*
++ * bq25890 charger (TI datasheet SLUSBZ7; Xiaomi's settings from the vendor DT, bq25890@6a:
++ * charge-voltage 4450 mV, charge-current 2000 mA, term-current 256 mA, auto D+/D-, ICO).
++ * Boot-arg veuxcharge: 0 = only REG0B for the charging state (as before); 1 =
++ * also its ADC: input voltage and type, input limit, charge current, battery voltage, logged
++ * when they change; 2 = also Xiaomi's settings: VREG 4448 mV, ICHG 1984 mA, ITERM 256 mA,
++ * HVDCP and MaxCharge on (9 V from a Quick Charge adapter), every write read back; the default since step 25
++ * (the developer's boots have had it since 12/12/2026; a computer's port stays at 500 mA). The
++ * charger's I2C watchdog (40 s) is kicked on every poll: if the kernel stops, the charger
++ * goes back to its power-on defaults by itself. With the battery at 45 C or more charging
++ * is turned off, and on again under 42 C.
++ */
++static int veux_charge_mode = 2;      /* (veux, step 25) 2 by default: standard 5 V charging up to 2 A */
++static bool veux_charge_set;
++static bool veux_charge_hot;
++
++static int
++charger_rmw(uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t v;
++	int e = veux_charger_read(reg, &v);
++	if (e) {
++		return e;
++	}
++	uint8_t n = (uint8_t)((v & ~mask) | (val & mask));
++	if (n != v && (e = veux_charger_write(reg, n)) != 0) {
++		return e;
++	}
++	uint8_t back;
++	if ((e = veux_charger_read(reg, &back)) != 0) {
++		return e;
++	}
++	/* REG03 bit 6 (WD_RST) and REG02 bit 7 (CONV_START) clear themselves. */
++	uint8_t selfclear = reg == 3 ? 0x40u : reg == 2 ? 0x80u : 0u;
++	return ((back ^ n) & mask & ~selfclear) ? EIO : 0;
++}
++
++static void
++charger_manage(int batt_dc)
++{
++	if (veux_charge_mode < 1) {
++		return;
++	}
++	static bool adc_on;
++	if (!adc_on) {
++		/* REG02: CONV_RATE (bit 6) continuous ADC conversions */
++		adc_on = charger_rmw(0x02, 0x40u, 0x40u) == 0;
++		uint8_t r[0x15];
++		for (unsigned i = 0; i < sizeof(r); i++) {
++			if (veux_charger_read((uint8_t)i, &r[i])) {
++				r[i] = 0xee;
++			}
++		}
++		IOLog("VEUX CHARGER: regs 00-14: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "%02x %02x %02x %02x %02x (adc %s, mode %d)\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
++		    r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20], adc_on ? "on" : "FAILED",
++		    veux_charge_mode);
++	}
++	if (veux_charge_mode >= 2) {
++		if (!veux_charge_set) {
++			int e = 0, n = 0;
++			/* REG06 VREG 7:2: 3840 + 16n mV, 38 -> 4448 */
++			if (charger_rmw(0x06, 0xfcu, (uint8_t)(38u << 2))) { e |= 1; } n++;
++			/* REG04 ICHG 6:0: 64n mA, 31 -> 1984 */
++			if (charger_rmw(0x04, 0x7fu, 31u)) { e |= 2; } n++;
++			/* REG05 ITERM 3:0: 64 + 64n mA, 3 -> 256 */
++			if (charger_rmw(0x05, 0x0fu, 3u)) { e |= 4; } n++;
++			/* REG02: ICO_EN (4), HVDCP_EN (3), MAXC_EN (2), AUTO_DPDM_EN (0). (step 25) HVDCP and MaxCharge (9 V
++			 * from a Quick Charge adapter) only with veuxcharge=3: the default is standard 5 V charging. */
++			if (charger_rmw(0x02, 0x1du, veux_charge_mode >= 3 ? 0x1du : 0x11u)) { e |= 8; } n++;
++			veux_charge_set = (e == 0);
++			IOLog("VEUX CHARGER: Xiaomi settings %s (errors %#x)\n", e ? "NOT all taken" : veux_charge_mode >= 3 ?
++			    "set: 4448 mV, 1984 mA, term 256 mA, HVDCP/MaxCharge on" : "set: 4448 mV, 1984 mA, term 256 mA, 5 V only", e);
++			(void)n;
++		}
++		/* REG03 WD_RST (bit 6): kick the 40 s watchdog. If it ever fires, the charger is back on
++		 * its defaults: set ours again. */
++		(void)charger_rmw(0x03, 0x40u, 0x40u);
++		uint8_t f;
++		if (veux_charger_read(0x0c, &f) == 0 && (f & 0x80u)) {	/* REG0C WATCHDOG_FAULT */
++			IOLog("VEUX CHARGER: watchdog fault: settings again\n");
++			veux_charge_set = false;
++		}
++	}
++	/* Hot battery: charge off at 45.0 C, on again under 42.0 C (REG03 CHG_CONFIG, bit 4). */
++	if (batt_dc >= 450 && !veux_charge_hot) {
++		veux_charge_hot = charger_rmw(0x03, 0x10u, 0) == 0;
++		IOLog("VEUX CHARGER: battery %d.%d C: charging off%s\n", batt_dc / 10, batt_dc % 10,
++		    veux_charge_hot ? "" : " FAILED");
++	} else if (batt_dc < 420 && veux_charge_hot) {
++		veux_charge_hot = !(charger_rmw(0x03, 0x10u, 0x10u) == 0);
++		IOLog("VEUX CHARGER: battery %d.%d C: charging on again\n", batt_dc / 10, batt_dc % 10);
++	}
++	/* ADC: REG11 VBUS_GD(7) VBUSV 6:0 (2600 + 100n mV), REG12 ICHGR 6:0 (50n mA), REG0E VBAT 6:0
++	 * (2304 + 20n mV), REG13 IDPM_LIM 5:0 (100 + 50n mA), REG0B VBUS_STAT 7:5. Logged on change. */
++	uint8_t vb, ic, bv, lim, st;
++	if (veux_charger_read(0x11, &vb) || veux_charger_read(0x12, &ic) || veux_charger_read(0x0e, &bv) ||
++	    veux_charger_read(0x13, &lim) || veux_charger_read(0x0b, &st)) {
++		return;
++	}
++	/*
++	 * The input limit. The bq25890 sets it from what it finds on D+/D- (VBUS_STAT): 500 mA for a computer's port
++	 * (type 1) and for an adapter it does not know (type 5), which is what a USB-C charger looks like here: it says
++	 * its current on CC, read by another chip. On 12/12/2026 a 120 W charger gave about 2% in half an hour (user): with
++	 * the screen on, 500 mA at 5 V is about what the phone draws. So with veuxcharge=2, for every type but a computer's
++	 * port (1) and OTG (7), 2000 mA (REG00 IINLIM 5:0: 100 + 50n mA, 38), and EN_ILIM (bit 6) off so that the ILIM
++	 * pin's resistor does not cap it. The chip's own input voltage regulation (VINDPM) takes the current down if the
++	 * charger cannot give it. Fast charging (the charge pumps, USB PD) is not this.
++	 */
++	if (veux_charge_mode >= 2 && (vb & 0x80u)) {
++		unsigned type = st >> 5;
++		if (type >= 2 && type <= 6) {
++			uint8_t r0;
++			if (veux_charger_read(0x00, &r0) == 0 && (r0 & 0x7fu) != 38u) {
++				int e = charger_rmw(0x00, 0x7fu, 38u);
++				IOLog("VEUX CHARGER: input type %u: limit %u -> 2000 mA, ILIM pin off (%s)\n", type,
++				    100u + 50u * (r0 & 0x3fu), e ? "NOT taken" : "taken");
++			}
++		}
++	}
++	static uint32_t last = 0xffffffffu;
++	unsigned vbus = (vb & 0x80u) ? 2600u + 100u * (vb & 0x7fu) : 0u;
++	uint32_t key = ((uint32_t)(st >> 5) << 24) | ((vbus / 500u) << 16) | (((ic & 0x7fu) / 4u) << 8) | (lim & 0x3fu);
++	if (key != last) {
++		last = key;
++		IOLog("VEUX CHARGER: input %u mV (type %u), limit %u mA, charge %u mA, battery %u mV, state %u\n", vbus,
++		    st >> 5, 100u + 50u * (lim & 0x3fu), 50u * (ic & 0x7fu), 2304u + 20u * (bv & 0x7fu), (st >> 3) & 3u);
++	}
++}
++
++class VeuxBattery : public IOPMPowerSource {
++	OSDeclareDefaultStructors(VeuxBattery);
++public:
++	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++private:
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fTimerAdded, fRunning, fReal, fGauge;
++	uint32_t fPollMS;
++	int fLastMode;
++	UInt32 fTemperature;
++	unsigned fLastPercent, fGaugeErrors;
++	bool fLastExternal;
++	void putNumber(const char *key, UInt32 value);
++	void putBool(const char *key, bool value);
++	void publish(unsigned percent, unsigned mv, int ma, bool external,
++	    bool capable, bool charging, bool full, bool measured, bool currentValid);
++	void poll(void);
++	bool pollGauge(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++	static bool readWord(unsigned address, uint16_t *value);
++	static unsigned estimatePercent(unsigned mv);
++};
++OSDefineMetaClassAndStructors(VeuxBattery, IOPMPowerSource);
++
++bool
++VeuxBattery::init(OSDictionary *dictionary)
++{
++	/* IOCatalogue calls init(dictionary). This XNU's IOPMPowerSource only
++	 * overrides init(void): explicitly run it to allocate its PS dictionary
++	 * and symbols, then copy the matching personality into the registry. */
++	if (!IOPMPowerSource::init()) {
++		return false;
++	}
++	fLoop = NULL;
++	fTimer = NULL;
++	fTimerAdded = fRunning = fReal = fGauge = false;
++	fPollMS = 1000;
++	fTemperature = 2500;
++	fLastPercent = 101;
++	fGaugeErrors = 0;
++	fLastExternal = false;
++	if (dictionary) {
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
++		if (!it) {
++			return false;
++		}
++		OSObject *object;
++		bool ok = true;
++		while ((object = it->getNextObject())) {
++			const OSSymbol *key = OSDynamicCast(OSSymbol, object);
++			if (!key || !setProperty(key, dictionary->getObject(key))) {
++				ok = false;
++				break;
++			}
++		}
++		it->release();
++		if (!ok) {
++			return false;
++		}
++	}
++	fLastMode = -1;
++	return true;
++}
++
++void
++VeuxBattery::putNumber(const char *key, UInt32 value)
++{
++	const OSSymbol *symbol = OSSymbol::withCString(key);
++	OSNumber *number = OSNumber::withNumber(value, 32);
++	if (symbol && number) {
++		setPSProperty(symbol, number);
++	}
++	OSSafeReleaseNULL(number);
++	OSSafeReleaseNULL(symbol);
++}
++
++void
++VeuxBattery::putBool(const char *key, bool value)
++{
++	const OSSymbol *symbol = OSSymbol::withCString(key);
++	if (symbol) {
++		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
++		symbol->release();
++	}
++}
++
++void
++VeuxBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
++    bool capable, bool charging, bool full, bool measured, bool currentValid)
++{
++	/* Use consistent mAh units (veux nominal=5000). powerd computes C*100/M. */
++	const unsigned capacity = (5000u * percent + 50u) / 100u;
++	setBatteryInstalled(true);
++	setCurrentCapacity(capacity);
++	setMaxCapacity(5000);
++	setExternalConnected(external);
++	setExternalChargeCapable(capable);
++	setIsCharging(charging);
++	setAtWarnLevel(false);
++	/* An uncalibrated voltage curve must not assert a critical shutdown. */
++	setAtCriticalLevel(false);
++	setVoltage(mv);
++	setAmperage(ma);
++	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
++	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
++	putBool("FullyCharged", full);
++	putBool("AppleRawExternalConnected", external);
++	putNumber("AppleRawCurrentCapacity", capacity);
++	putNumber("AppleRawMaxCapacity", 5000);
++	putNumber("DesignCapacity", 5000);
++	putNumber("InstantAmperage", (UInt32)ma);
++	/* iOS battery convention: centidegrees C; measured only with the gauge. */
++	putNumber("Temperature", fTemperature);
++	putBool("VeuxBatteryHardwareSampleValid", measured);
++	putBool("VeuxBatteryCurrentValid", currentValid);
++	putBool("VeuxBatterySOCEstimated", measured && !fGauge);
++	putBool("VeuxBatteryTemperatureEstimated", !fGauge);
++	putBool("VeuxBatteryFallback", !measured);
++	putNumber("VeuxBatteryPercent", percent);
++
++	/* IOPMCopyBatteryInfo's per-source compatibility dictionary. */
++	OSDictionary *legacy = OSDictionary::withCapacity(7);
++	if (legacy) {
++		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
++		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
++		    kIOBatteryFlagsKey};
++		UInt32 values[] = {capacity, 5000, mv, (UInt32)ma, 0,
++		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
++		    (charging ? kIOBatteryCharge : 0))};
++		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
++			OSNumber *number = OSNumber::withNumber(values[i], 32);
++			if (number) {
++				legacy->setObject(keys[i], number);
++				number->release();
++			}
++		}
++		setLegacyIOBatteryInfo(legacy);
++		legacy->release();
++	}
++	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
++	int mode = measured ? (fGauge ? 2 : 1) : 0;
++	if (mode != fLastMode || percent != fLastPercent || external != fLastExternal) {
++		IOLog("VEUX BATTERY: %s, %u%% %umV %dmA %u.%02uC external=%d charging=%d full=%d\n",
++		    mode == 2 ? "bq27z561" : mode == 1 ? "PM6150 / estimated SOC" : "static fallback",
++		    percent, mv, ma, (unsigned)fTemperature / 100u, (unsigned)fTemperature % 100u,
++		    external, charging, full);
++		fLastMode = mode;
++		fLastPercent = percent;
++		fLastExternal = external;
++	}
++}
++
++/* Keep the proven single-byte observer command. Read two matching whole
++ * words to reject most torn ADC samples without writing the QG HOLD bit.
++ * This is a bounded consistency check, not a hardware snapshot guarantee. */
++bool
++VeuxBattery::readWord(unsigned address, uint16_t *value)
++{
++	uint16_t previous = 0;
++	for (unsigned attempt = 0; attempt < 4; ++attempt) {
++		uint8_t lo, hi;
++		if (veux_spmi_read(0, address, &lo) ||
++		    veux_spmi_read(0, address + 1, &hi)) {
++			return false;
++		}
++		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
++		if (attempt && next == previous) {
++			*value = next;
++			return true;
++		}
++		previous = next;
++	}
++	return false;
++}
++
++unsigned
++VeuxBattery::estimatePercent(unsigned mv)
++{
++	/* Generic single-cell curve, intentionally NOT advertised as QG SOC.
++	 * Load sag, temperature, aging and charging introduce large errors. */
++	static const unsigned volts[] = {3400, 3500, 3600, 3700, 3800, 3900,
++	    4000, 4100, 4200, 4350};
++	static const unsigned soc[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
++	if (mv <= volts[0]) {
++		return soc[0];
++	}
++	for (unsigned i = 1; i < sizeof(volts) / sizeof(volts[0]); ++i) {
++		if (mv < volts[i]) {
++			return soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
++			       (volts[i] - volts[i - 1]);
++		}
++	}
++	return 100;
++}
++
++/* bq27z561 standard commands (TI TRM): little-endian words. */
++bool
++VeuxBattery::pollGauge(void)
++{
++	uint16_t soc, mv, current, status, temperature;
++	int e;
++	if ((e = veux_gauge_read(0x2c, &soc)) || (e = veux_gauge_read(0x08, &mv)) ||
++	    (e = veux_gauge_read(0x0c, &current)) || (e = veux_gauge_read(0x0a, &status)) ||
++	    (e = veux_gauge_read(0x06, &temperature))) {
++		if ((fGaugeErrors++ % 20u) == 0) {
++			IOLog("VEUX BATTERY: bq27z561 read error %d\n", e);
++		}
++		return false;
++	}
++	/* Reject implausible words (bus noise reads as 0x0000 / 0xffff). */
++	if (soc > 100 || mv < 2800 || mv > 4600 || temperature < 2331 || temperature > 3731) {
++		if ((fGaugeErrors++ % 20u) == 0) {
++			IOLog("VEUX BATTERY: bq27z561 implausible soc=%u mv=%u temp=%u status=%#x\n",
++			    soc, mv, temperature, status);
++		}
++		return false;
++	}
++	int ma = (int16_t)current;	/* positive while charging */
++	bool full = (status & 0x20u) != 0;			/* FC */
++	bool external = !(status & 0x40u) || ma > 0;		/* not DSG */
++	bool charging = external && ma > 0 && !full;
++	/*
++	 * The charger knows: bq25890 REG0B (VBUS_STAT 7:5, CHRG_STAT 4:3, PG_STAT 2).
++	 * Input present = power good or any VBUS type; charging = pre-charge or fast
++	 * charge; charge done = full. On a read error the gauge's guess stays.
++	 */
++	uint8_t chg;
++	static bool chgLogged;
++	if (veux_charger_read(0x0b, &chg) == 0) {
++		uint8_t pn = 0;
++		if (!chgLogged && veux_charger_read(0x14, &pn) == 0) {
++			IOLog("VEUX CHARGER: bq2589x REG0B=%#x REG14=%#x (part %u)\n", chg, pn, (pn >> 3) & 7u);
++			chgLogged = true;
++		}
++		unsigned state = (chg >> 3) & 3u;
++		external = (chg & 0x04u) || (chg & 0xe0u);
++		charging = external && (state == 1 || state == 2);
++		full = full || (external && state == 3);
++	} else if ((fGaugeErrors++ % 60u) == 0) {
++		IOLog("VEUX CHARGER: bq25890 read failed; using the gauge's guess\n");
++	}
++	/* 0.1 K -> centidegrees C */
++	fTemperature = temperature > 2731 ? (UInt32)(temperature - 2731u) * 10u : 0u;
++	charger_manage((int)temperature - 2731);
++	publish(soc, mv, ma, external, external, charging, full, true, true);
++	return true;
++}
++
++void
++VeuxBattery::poll(void)
++{
++	if (fGauge) {
++		/* Keep the last good reading across a transient bus error. */
++		if (!pollGauge() && fLastMode != 2) {
++			fTemperature = 2500;
++			publish(100, 4200, 0, true, true, false, true, false, false);
++		}
++		return;
++	}
++	uint8_t type, present, usb, path, charger, error, temperature;
++	uint16_t rawVoltage;
++	bool valid = fReal &&
++	    !veux_spmi_read(0, 0x4804, &type) && type == 0x0d &&
++	    !veux_spmi_read(0, 0x4808, &present) && (present & 1u) &&
++	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
++	    !veux_spmi_read(0, 0x1310, &usb) &&
++	    !veux_spmi_read(0, 0x110b, &path) &&
++	    !veux_spmi_read(0, 0x1006, &charger) &&
++	    !veux_spmi_read(0, 0x1007, &error) &&
++	    !veux_spmi_read(0, 0x100d, &temperature);
++	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
++	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
++	valid = valid && mv >= 2800 && mv <= 4600;
++	if (!valid) {
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
++	bool external = (usb & 0x10u) != 0;
++	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
++	unsigned state = charger & 7u;
++	bool charging = capable && state >= 1 && state <= 4 &&
++	    !(error & 2u) && !(temperature & 0x0cu);
++	/* Inhibit (0) does not by itself establish full capacity. */
++	bool full = external && state == 5 && !(error & 2u);
++	int ma = 0;
++	uint8_t subtype;
++	uint16_t rawCurrent;
++	bool currentValid = !veux_spmi_read(0, 0x4805, &subtype) &&
++	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
++	    rawCurrent != 0x8000;
++	if (currentValid) {
++		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
++		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
++		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++	}
++	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
++	    charging, full, true, currentValid);
++}
++
++void
++VeuxBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	VeuxBattery *self = OSDynamicCast(VeuxBattery, owner);
++	if (self && self->fRunning) {
++		self->poll();
++		sender->setTimeoutMS(self->fPollMS);
++	}
++}
++
++bool
++VeuxBattery::start(IOService *provider)
++{
++	if (!IOPMPowerSource::start(provider)) {
++		return false;
++	}
++	int real = 2;
++	(void)PE_parse_boot_argn("veuxbattery", &real, sizeof(real));
++	(void)PE_parse_boot_argn("veuxcharge", &veux_charge_mode, sizeof(veux_charge_mode));
++	/* Poll period: boot-arg veuxbattery_secs, default 1 (user: as fast as possible). One
++	 * poll is about 10 ms of software I2C; iOS is only notified when a value changes. */
++	uint32_t secs = 1;
++	(void)PE_parse_boot_argn("veuxbattery_secs", &secs, sizeof(secs));
++	fPollMS = (secs < 1 ? 1 : secs > 300 ? 300 : secs) * 1000;
++	fGauge = real == 2 && veux_gauge_init() == 0;
++	fReal = fGauge || (real == 1 && veux_spmi_init() == 0);
++	/* Publish a complete source BEFORE registerService wakes powerd. */
++	poll();
++	if (fReal) {
++		fLoop = IOWorkLoop::workLoop();
++		fTimer = IOTimerEventSource::timerEventSource(this, &VeuxBattery::timerFired);
++		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++			fTimerAdded = true;
++			fRunning = true;
++			fTimer->setTimeoutMS(fPollMS);
++		} else {
++			fReal = fGauge = false;
++			poll();
++			IOLog("VEUX BATTERY: timer unavailable; static fallback\n");
++		}
++	}
++	registerService();
++	return true;
++}
++
++void
++VeuxBattery::stop(IOService *provider)
++{
++	if (fLoop && fTimerAdded) {
++		/* Serialize against a running timer callback, including rearming. */
++		(void)fLoop->runAction(&VeuxBattery::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++		fTimerAdded = false;
++	}
++	IOPMPowerSource::stop(provider);
++}
++
++IOReturn
++VeuxBattery::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	VeuxBattery *self = OSDynamicCast(VeuxBattery, owner);
++	if (!self) {
++		return kIOReturnBadArgument;
++	}
++	self->fRunning = false;
++	self->fTimer->cancelTimeout();
++	self->fTimer->disable();
++	return kIOReturnSuccess;
++}
++
++void
++VeuxBattery::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOPMPowerSource::free();
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -987,6 +987,37 @@ recount_processor_usage(struct recount_processor *pr,
+ 	*idle_time_out = idle_time;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * (veux, step 28) One CPU's idle time so far (mach absolute, up to now if it is idle), for the CPU clock governor in
++ * bsd/dev/veux_thermal.c; as the Pixel 3 port's blue_cpu_idle_abs (andyleenz/pixel3-ios 0200, MIT). Read without locks:
++ * the stamp is read on both sides of the total and the read retried if it moved. ~0: no such CPU.
++ */
++uint64_t veux_cpu_idle_abs(int cpu);
++uint64_t
++veux_cpu_idle_abs(int cpu)
++{
++	processor_t p = cpu_to_processor(cpu);
++	if (p == PROCESSOR_NULL) {
++		return ~0ULL;
++	}
++	struct recount_processor *pr = &p->pr_recount;
++	for (int tries = 0;; tries++) {
++		uint64_t s1 = os_atomic_load_wide(&pr->rpr_state_last_abs_time, acquire);
++		uint64_t idle = os_atomic_load_wide(&pr->rpr_idle_time_mach, acquire);
++		uint64_t now = mach_absolute_time();
++		uint64_t s2 = os_atomic_load_wide(&pr->rpr_state_last_abs_time, acquire);
++		if (s1 != s2 && tries < 4) {
++			continue;
++		}
++		if ((s2 & RCT_PR_IDLING) == RCT_PR_IDLING && now > _state_time(s2)) {
++			idle += now - _state_time(s2);
++		}
++		return idle;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
++
+ bool
+ recount_task_thread_perf_level_usage(struct task *task, uint64_t tid,
+     struct recount_usage *usage_levels)

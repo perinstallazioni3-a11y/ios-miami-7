@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.veux.audio</string>
+	<key>CFBundleName</key>
+	<string>VeuxAudio</string>
+	<key>CFBundleExecutable</key>
+	<string>VeuxAudio</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
+	<!-- an AudioServerPlugIn (kAudioServerPlugInTypeUUID) and the factory that makes it (veuxaudio.c) -->
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>57C87D31-44AB-4A82-8307-300F3613C624</string>
+		</array>
+	</dict>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>57C87D31-44AB-4A82-8307-300F3613C624</key>
+		<string>VeuxAudio_Create</string>
+	</dict>
+</dict>
+</plist>

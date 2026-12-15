@@ -1,0 +1,40 @@
+# Never in git: Apple, Xiaomi and ROM files, and anything built from them
+*.ipsw
+*.dmg
+*.im4p
+*.apfs
+*.dtb
+*.dtbo
+DeviceTree*.bin
+identity.bin
+/firmware/
+ios16-root*.img
+ios16-root*.simg
+*.payload
+
+# device dumps and logs: persist/modemst/fsg hold IMEI and calibration, the live device tree and logs the serial
+backup/
+dtb/
+recovery/
+logs/
+/phone.dts
+/dts-android/
+
+# build output (the kernel comes from GitHub Actions; the shim and the root are built locally)
+shim/out/
+xnu/out/
+xnu/out-*/
+ci/
+build/
+/research/
+__pycache__/
+/hakios-uefi/tools/vxtool/target/
+
+# tracker: the key stays in TRACKER_TOKEN or the CLI's saved login, never in git
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md
+
+# userland build output
+userland/*/out/

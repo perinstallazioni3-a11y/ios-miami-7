@@ -1,0 +1,949 @@
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -32,10 +32,21 @@
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/* VEUX has a built-in portable AES provider for the legacy CBC/ECB API. */
++extern const struct ccmode_cbc veux_aes_cbc_encrypt;
++extern const struct ccmode_cbc veux_aes_cbc_decrypt;
++#define AES_CBC_ENCRYPT_MODE (&veux_aes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (&veux_aes_cbc_decrypt)
++#else
++#define AES_CBC_ENCRYPT_MODE (g_crypto_funcs->ccaes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (g_crypto_funcs->ccaes_cbc_decrypt)
++#endif
++
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_encrypt_ctx)) {
+@@ -49,7 +60,7 @@ aes_rval
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -72,7 +83,7 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_decrypt_ctx)) {
+@@ -86,7 +97,7 @@ aes_rval
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+diff --git a/libkern/crypto/corecrypto_md5.c b/libkern/crypto/corecrypto_md5.c
+--- a/libkern/crypto/corecrypto_md5.c
++++ b/libkern/crypto/corecrypto_md5.c
+@@ -17,6 +17,62 @@ setCount(MD5_CTX *ctx, uint64_t count)
+ }
+ 
+ /* Copy a ccdigest ctx into a legacy MD5 context */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX has no corecrypto kext (g_crypto_funcs stays NULL). MD5 uses
++ * BearSSL's portable implementation (libkern/crypto/veux_md5.c), with
++ * MD5_CTX carrying exactly its state: chaining value, byte count and the
++ * partial block, converted around each call like the corecrypto path does.
++ */
++#include "veux_bearssl/inc/bearssl_hash.h"
++
++static void
++MD5ToBr(MD5_CTX *md5_ctx, br_md5_context *br_ctx)
++{
++	br_md5_init(br_ctx);
++	memcpy(br_ctx->val, md5_ctx->state, sizeof(br_ctx->val));
++	br_ctx->count = getCount(md5_ctx);
++	memcpy(br_ctx->buf, md5_ctx->buffer, sizeof(br_ctx->buf));
++}
++
++static void
++BrToMD5(const br_md5_context *br_ctx, MD5_CTX *md5_ctx)
++{
++	memcpy(md5_ctx->state, br_ctx->val, sizeof(md5_ctx->state));
++	setCount(md5_ctx, br_ctx->count);
++	memcpy(md5_ctx->buffer, br_ctx->buf, sizeof(md5_ctx->buffer));
++}
++
++void
++MD5Init(MD5_CTX *ctx)
++{
++	br_md5_context br_ctx;
++
++	br_md5_init(&br_ctx);
++	BrToMD5(&br_ctx, ctx);
++}
++
++void
++MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
++{
++	br_md5_context br_ctx;
++
++	MD5ToBr(ctx, &br_ctx);
++	br_md5_update(&br_ctx, data, len);
++	BrToMD5(&br_ctx, ctx);
++}
++
++void
++MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
++{
++	br_md5_context br_ctx;
++
++	MD5ToBr(ctx, &br_ctx);
++	br_md5_out(&br_ctx, digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_VEUX */
++
+ static void
+ DiToMD5(const struct ccdigest_info *di, struct ccdigest_ctx *di_ctx, MD5_CTX *md5_ctx)
+ {
+@@ -68,3 +124,5 @@ MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
+ 	MD5ToDi(di, ctx, di_ctx);
+ 	ccdigest_final(di, di_ctx, digest);
+ }
++
++#endif /* !ARM64_BOARD_CONFIG_VEUX */
+diff --git a/libkern/crypto/corecrypto_sha1.c b/libkern/crypto/corecrypto_sha1.c
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -16,6 +16,62 @@ setCount(SHA1_CTX *ctx, uint64_t count)
+ 	ctx->c.b64[0] = count;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX has no corecrypto kext (g_crypto_funcs stays NULL). SHA-1 uses
++ * BearSSL's portable implementation (libkern/crypto/veux_sha1.c), with
++ * SHA1_CTX carrying exactly its state: chaining value, byte count and the
++ * partial block, converted around each call like the corecrypto path does.
++ */
++#include "veux_bearssl/inc/bearssl_hash.h"
++
++static void
++SHA1ToBr(SHA1_CTX *sha1_ctx, br_sha1_context *br_ctx)
++{
++	br_sha1_init(br_ctx);
++	memcpy(br_ctx->val, sha1_ctx->h.b32, sizeof(br_ctx->val));
++	br_ctx->count = getCount(sha1_ctx);
++	memcpy(br_ctx->buf, sha1_ctx->m.b8, sizeof(br_ctx->buf));
++}
++
++static void
++BrToSHA1(const br_sha1_context *br_ctx, SHA1_CTX *sha1_ctx)
++{
++	memcpy(sha1_ctx->h.b32, br_ctx->val, sizeof(sha1_ctx->h.b32));
++	setCount(sha1_ctx, br_ctx->count);
++	memcpy(sha1_ctx->m.b8, br_ctx->buf, sizeof(sha1_ctx->m.b8));
++}
++
++void
++SHA1Init(SHA1_CTX *ctx)
++{
++	br_sha1_context br_ctx;
++
++	br_sha1_init(&br_ctx);
++	BrToSHA1(&br_ctx, ctx);
++}
++
++void
++SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
++{
++	br_sha1_context br_ctx;
++
++	SHA1ToBr(ctx, &br_ctx);
++	br_sha1_update(&br_ctx, data, len);
++	BrToSHA1(&br_ctx, ctx);
++}
++
++void
++SHA1Final(void *digest, SHA1_CTX *ctx)
++{
++	br_sha1_context br_ctx;
++
++	SHA1ToBr(ctx, &br_ctx);
++	br_sha1_out(&br_ctx, digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_VEUX */
++
+ /* Copy a ccdigest ctx into a legacy SHA1 context */
+ static void
+ DiToSHA1(const struct ccdigest_info *di, struct ccdigest_ctx *di_ctx, SHA1_CTX *sha1_ctx)
+@@ -69,6 +125,8 @@ SHA1Final(void *digest, SHA1_CTX *ctx)
+ 	ccdigest_final(di, di_ctx, digest);
+ }
+ 
++#endif /* !ARM64_BOARD_CONFIG_VEUX */
++
+ /* This is not publicised in header, but exported in libkern.exports */
+ void SHA1Final_r(SHA1_CTX *context, void *digest);
+ void
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -34,38 +34,101 @@
+ 
+ #if defined(CRYPTO_SHA2)
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX has no corecrypto kext, so g_crypto_funcs stays NULL. SHA-256 uses
++ * XNU's built-in implementation directly, as the VEUX PRNG does; this also
++ * serves code-signing page hashes. SHA-384/512 use BearSSL's portable
++ * implementation (libkern/crypto/veux_sha2big.c), its context stored in
++ * the caller's SHA384_CTX/SHA512_CTX.
++ */
++#include <corecrypto/ccsha2.h>
++#define SHA256_DI()                     (&ccsha256_ltc_di)
++#define SHA256_INIT(di, ctx)            ccdigest_init(di, ctx)
++#define SHA256_UPDATE(di, ctx, len, d)  ccdigest_update(di, ctx, len, d)
++#else
++#define SHA256_DI()                     (g_crypto_funcs->ccsha256_di)
++#define SHA256_INIT(di, ctx)            g_crypto_funcs->ccdigest_init_fn(di, ctx)
++#define SHA256_UPDATE(di, ctx, len, d)  g_crypto_funcs->ccdigest_update_fn(di, ctx, len, d)
++#endif
++
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+ 	if (ccdigest_di_size(di) > sizeof(SHA256_CTX)) {
+ 		panic("%s: inconsistent size for SHA256 context", __FUNCTION__);
+ 	}
+ 
+-	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++	SHA256_INIT(di, ctx->ctx);
+ }
+ 
+ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+-	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++	SHA256_UPDATE(di, ctx->ctx, len, data);
+ }
+ 
+ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/inc/bearssl_hash.h"
++
++_Static_assert(sizeof(br_sha384_context) <= sizeof(SHA512_CTX),
++    "BearSSL SHA-384/512 context must fit in SHA512_CTX");
++#define BR_CTX(ctx) ((br_sha384_context *)(void *)(ctx))
++
++void
++SHA384_Init(SHA384_CTX *ctx)
++{
++	br_sha384_init(BR_CTX(ctx));
++}
++
++void
++SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
++{
++	br_sha384_update(BR_CTX(ctx), data, len);
++}
++
++void
++SHA384_Final(void *digest, SHA384_CTX *ctx)
++{
++	br_sha384_out(BR_CTX(ctx), digest);
++}
++
++void
++SHA512_Init(SHA512_CTX *ctx)
++{
++	br_sha512_init(BR_CTX(ctx));
++}
++
++void
++SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
++{
++	br_sha512_update(BR_CTX(ctx), data, len);
++}
++
++void
++SHA512_Final(void *digest, SHA512_CTX *ctx)
++{
++	br_sha512_out(BR_CTX(ctx), digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_VEUX */
++
+ void
+ SHA384_Init(SHA384_CTX *ctx)
+ {
+@@ -131,6 +194,8 @@ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
+ 
++#endif /* !ARM64_BOARD_CONFIG_VEUX */
++
+ #else
+ 
+ /* As these are part of the KPI, we need to stub them out for any kernel configuration that does not support SHA2. */
+diff --git a/libkern/crypto/veux_aes.c b/libkern/crypto/veux_aes.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes.c
+@@ -0,0 +1,111 @@
++/*
++ * VEUX legacy AES CBC/ECB provider backed by BearSSL's portable bitslice AES.
++ * Upstream sources and MIT license are staged by 0020-stage-bearssl.sh.
++ * No heap, SIMD or CPU crypto extension is needed. Contexts can be copied:
++ * their only pointer is the immutable BearSSL class descriptor.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <libkern/libkern.h>
++#include <libkern/crypto/aes.h>
++#include <corecrypto/ccmode.h>
++#include <corecrypto/cc_error.h>
++#include "veux_bearssl/inc/bearssl_block.h"
++
++_Static_assert(sizeof(br_aes_ct_cbcenc_keys) <= sizeof(aes_encrypt_ctx),
++    "BearSSL encryption context does not fit the XNU AES ABI");
++_Static_assert(sizeof(br_aes_ct_cbcdec_keys) <= sizeof(aes_decrypt_ctx),
++    "BearSSL decryption context does not fit the XNU AES ABI");
++
++static int
++veux_aes_encrypt_init(const struct ccmode_cbc *mode, cccbc_ctx *ctx,
++    size_t key_len, const void *key)
++{
++    (void)mode;
++    if (ctx == NULL) {
++        return CCERR_PARAMETER;
++    }
++    cc_clear(sizeof(br_aes_ct_cbcenc_keys), ctx);
++    if (key == NULL || (key_len != 16 && key_len != 24 && key_len != 32)) {
++        return CCERR_PARAMETER;
++    }
++    br_aes_ct_cbcenc_init((br_aes_ct_cbcenc_keys *)(void *)ctx, key, key_len);
++    return CCERR_OK;
++}
++
++static int
++veux_aes_decrypt_init(const struct ccmode_cbc *mode, cccbc_ctx *ctx,
++    size_t key_len, const void *key)
++{
++    (void)mode;
++    if (ctx == NULL) {
++        return CCERR_PARAMETER;
++    }
++    cc_clear(sizeof(br_aes_ct_cbcdec_keys), ctx);
++    if (key == NULL || (key_len != 16 && key_len != 24 && key_len != 32)) {
++        return CCERR_PARAMETER;
++    }
++    br_aes_ct_cbcdec_init((br_aes_ct_cbcdec_keys *)(void *)ctx, key, key_len);
++    return CCERR_OK;
++}
++
++static int
++veux_aes_check(const void *ctx, const void *iv, size_t nblocks,
++    const void *in, void *out, unsigned rounds)
++{
++    if (ctx == NULL || iv == NULL ||
++        (rounds != 10 && rounds != 12 && rounds != 14)) {
++        return CCERR_PARAMETER;
++    }
++    if (nblocks > SIZE_MAX / 16) {
++        return CCERR_OVERFLOW;
++    }
++    if (nblocks != 0 && (in == NULL || out == NULL)) {
++        return CCERR_PARAMETER;
++    }
++    return CCERR_OK;
++}
++
++static int
++veux_aes_encrypt_cbc(const cccbc_ctx *ctx, cccbc_iv *iv, size_t nblocks,
++    const void *in, void *out)
++{
++    const br_aes_ct_cbcenc_keys *key = (const void *)ctx;
++    int error = veux_aes_check(ctx, iv, nblocks, in, out,
++        key == NULL ? 0 : key->num_rounds);
++    if (error != CCERR_OK || nblocks == 0) {
++        return error;
++    }
++    /* BearSSL is in-place; copy first so both corecrypto API forms work. */
++    memmove(out, in, nblocks * 16);
++    br_aes_ct_cbcenc_run(key, iv, out, nblocks * 16);
++    return CCERR_OK;
++}
++
++static int
++veux_aes_decrypt_cbc(const cccbc_ctx *ctx, cccbc_iv *iv, size_t nblocks,
++    const void *in, void *out)
++{
++    const br_aes_ct_cbcdec_keys *key = (const void *)ctx;
++    int error = veux_aes_check(ctx, iv, nblocks, in, out,
++        key == NULL ? 0 : key->num_rounds);
++    if (error != CCERR_OK || nblocks == 0) {
++        return error;
++    }
++    memmove(out, in, nblocks * 16);
++    br_aes_ct_cbcdec_run(key, iv, out, nblocks * 16);
++    return CCERR_OK;
++}
++
++const struct ccmode_cbc veux_aes_cbc_encrypt = {
++    .size = sizeof(br_aes_ct_cbcenc_keys),
++    .block_size = 16,
++    .init = veux_aes_encrypt_init,
++    .cbc = veux_aes_encrypt_cbc,
++};
++const struct ccmode_cbc veux_aes_cbc_decrypt = {
++    .size = sizeof(br_aes_ct_cbcdec_keys),
++    .block_size = 16,
++    .init = veux_aes_decrypt_init,
++    .cbc = veux_aes_decrypt_cbc,
++};
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/libkern/crypto/veux_aes_ct.c b/libkern/crypto/veux_aes_ct.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes_ct.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/symcipher/aes_ct.c"
++#endif
+diff --git a/libkern/crypto/veux_aes_ct_cbcdec.c b/libkern/crypto/veux_aes_ct_cbcdec.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes_ct_cbcdec.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/symcipher/aes_ct_cbcdec.c"
++#endif
+diff --git a/libkern/crypto/veux_aes_ct_cbcenc.c b/libkern/crypto/veux_aes_ct_cbcenc.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes_ct_cbcenc.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/symcipher/aes_ct_cbcenc.c"
++#endif
+diff --git a/libkern/crypto/veux_aes_ct_dec.c b/libkern/crypto/veux_aes_ct_dec.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes_ct_dec.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/symcipher/aes_ct_dec.c"
++#endif
+diff --git a/libkern/crypto/veux_aes_ct_enc.c b/libkern/crypto/veux_aes_ct_enc.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_aes_ct_enc.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/symcipher/aes_ct_enc.c"
++#endif
+diff --git a/libkern/crypto/veux_dec32be.c b/libkern/crypto/veux_dec32be.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_dec32be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/dec32be.c"
++#endif
+diff --git a/libkern/crypto/veux_dec32le.c b/libkern/crypto/veux_dec32le.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_dec32le.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/dec32le.c"
++#endif
+diff --git a/libkern/crypto/veux_dec64be.c b/libkern/crypto/veux_dec64be.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_dec64be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/dec64be.c"
++#endif
+diff --git a/libkern/crypto/veux_enc32be.c b/libkern/crypto/veux_enc32be.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_enc32be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/enc32be.c"
++#endif
+diff --git a/libkern/crypto/veux_enc32le.c b/libkern/crypto/veux_enc32le.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_enc32le.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/enc32le.c"
++#endif
+diff --git a/libkern/crypto/veux_enc64be.c b/libkern/crypto/veux_enc64be.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_enc64be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/codec/enc64be.c"
++#endif
+diff --git a/libkern/crypto/veux_md5.c b/libkern/crypto/veux_md5.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_md5.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/hash/md5.c"
++#endif
+diff --git a/libkern/crypto/veux_sha1.c b/libkern/crypto/veux_sha1.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_sha1.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/hash/sha1.c"
++#endif
+diff --git a/libkern/crypto/veux_sha2big.c b/libkern/crypto/veux_sha2big.c
+new file mode 100644
+--- /dev/null
++++ b/libkern/crypto/veux_sha2big.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include "veux_bearssl/src/hash/sha2big.c"
++#endif
+diff --git a/osfmk/prng/entropy.c b/osfmk/prng/entropy.c
+--- a/osfmk/prng/entropy.c
++++ b/osfmk/prng/entropy.c
+@@ -40,6 +40,10 @@
+ #include <machine/machine_routines.h>
+ #include <libkern/section_keywords.h>
+ #include <sys/cdefs.h>
++#if defined(VEUX)
++#include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
++#endif
+ 
+ // The number of samples we can hold in an entropy buffer.
+ #define ENTROPY_MAX_SAMPLE_COUNT (2048)
+@@ -93,13 +97,14 @@ typedef struct entropy_data {
+ 	// State for a SHA256 computation. This is used to accumulate
+ 	// entropy samples from across all CPUs. It is finalized when
+ 	// entropy is provided to the consumer of this module.
++#if defined(VEUX)
++	ccdigest_ctx_decl(CCSHA256_STATE_SIZE, CCSHA256_BLOCK_SIZE, sha256_ctx);
++#else
+ 	SHA256_CTX sha256_ctx;
++#endif
+ 
+-	// Since the corecrypto kext is not loaded when this module is
+-	// initialized, we cannot initialize the SHA256 state at that
+-	// time. Instead, we initialize it lazily during entropy
+-	// consumption. This flag tracks whether initialization is
+-	// complete.
++	// Initialize the hash lazily during entropy consumption. On Apple
++	// platforms this also waits for the corecrypto kext to be loaded.
+ 	bool sha256_ctx_init;
+ 
+ 	// A buffer to hold a bitmap with one bit per sample of an entropy
+@@ -473,6 +478,38 @@ entropy_health_test(uint32_t sample_count, entropy_sample_t *samples, __assert_o
+ 	return result;
+ }
+ 
++/* VEUX uses the same built-in digest as early_random, without a kext. */
++static void
++entropy_hash_init(void)
++{
++#if defined(VEUX)
++	ccdigest_init(&ccsha256_ltc_di, entropy_data.sha256_ctx);
++#else
++	SHA256_Init(&entropy_data.sha256_ctx);
++#endif
++}
++
++static void
++entropy_hash_update(const void *data, size_t nbytes)
++{
++#if defined(VEUX)
++	ccdigest_update(&ccsha256_ltc_di, entropy_data.sha256_ctx, nbytes, data);
++#else
++	SHA256_Update(&entropy_data.sha256_ctx, data, nbytes);
++#endif
++}
++
++static void
++entropy_hash_final(void *out)
++{
++#if defined(VEUX)
++	ccdigest_final(&ccsha256_ltc_di, entropy_data.sha256_ctx, out);
++	ccdigest_ctx_clear(CCSHA256_STATE_SIZE, CCSHA256_BLOCK_SIZE, entropy_data.sha256_ctx);
++#else
++	SHA256_Final(out, &entropy_data.sha256_ctx);
++#endif
++}
++
+ int32_t
+ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ {
+@@ -485,12 +522,13 @@ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ 	int32_t sample_count = 0;
+ 	*entropy_size = 0;
+ 
+-	// The first call to this function comes while the corecrypto kext
+-	// is being loaded. We require SHA256 to accumulate entropy
+-	// samples.
++	// Apple platforms need the corecrypto kext's SHA256 implementation.
++	// VEUX links the digest into the kernel instead.
++#if !defined(VEUX)
+ 	if (__improbable(!crypto_init)) {
+ 		return sample_count;
+ 	}
++#endif
+ 
+ 	// There is only one consumer (the kernel PRNG), but they could
+ 	// try to consume entropy from different threads. We simply fail
+@@ -499,11 +537,9 @@ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ 		return sample_count;
+ 	}
+ 
+-	// This only happens on the first call to this function. We cannot
+-	// perform this initialization in entropy_init because the
+-	// corecrypto kext is not loaded yet.
++	// Initialize the accumulator on first use, after SHA256 is available.
+ 	if (__improbable(!entropy_data.sha256_ctx_init)) {
+-		SHA256_Init(&entropy_data.sha256_ctx);
++		entropy_hash_init();
+ 		entropy_data.sha256_ctx_init = true;
+ 	}
+ 
+@@ -539,7 +575,7 @@ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ 		// We accumulate the samples regardless of whether the test
+ 		// failed or a particular sample was filtered. It cannot hurt.
+ 		entropy_data.total_sample_count += filtered_sample_count;
+-		SHA256_Update(&entropy_data.sha256_ctx, e->samples, cpu_sample_count * sizeof(e->samples[0]));
++		entropy_hash_update(e->samples, cpu_sample_count * sizeof(e->samples[0]));
+ 
+ 		// "Drain" the per-CPU buffer by resetting its sample count.
+ 		os_atomic_store(&e->sample_count, 0, relaxed);
+@@ -576,8 +612,8 @@ entropy_provide(size_t *entropy_size, void *entropy, __unused void *arg)
+ 		goto out;
+ 	}
+ 
+-	SHA256_Final(entropy, &entropy_data.sha256_ctx);
+-	SHA256_Init(&entropy_data.sha256_ctx);
++	entropy_hash_final(entropy);
++	entropy_hash_init();
+ 	entropy_data.read_sample_count = entropy_data.total_sample_count;
+ 
+ 	sample_count = n;
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -145,6 +145,140 @@ static struct {
+ 		     .strictFIPS = 0,
+ 	     }};
+ 
++#if defined(VEUX)
++/*
++ * The corecrypto kext normally installs the kernel PRNG. VEUX has no such
++ * kext: use the built-in HMAC-SHA256 DRBG, just as early_random does. A
++ * single mutex serializes generation and reseeding across all CPUs. This
++ * favors a small, auditable bring-up implementation over per-CPU scaling.
++ * This registers only the PRNG, not the unrelated g_crypto_funcs table.
++ */
++#include <kern/startup.h>
++
++static LCK_GRP_DECLARE(veux_prng_group, "veux-prng");
++static LCK_MTX_DECLARE(veux_prng_lock, &veux_prng_group);
++static struct cckprng_ctx veux_prng_ctx;
++static const struct ccdrbg_nisthmac_custom veux_prng_custom = {
++	.di = &ccsha256_ltc_di,
++	.strictFIPS = 0,
++};
++static cckprng_getentropy veux_getentropy;
++static void *veux_getentropy_arg;
++static unsigned veux_max_ngens;
++static bool veux_generators[MAX_CPUS];
++
++static struct ccdrbg_state *
++veux_prng_state(struct cckprng_ctx *ctx)
++{
++	return (struct ccdrbg_state *)ctx->drbg_state;
++}
++
++static void
++veux_prng_check(int status)
++{
++	if (status != CCDRBG_STATUS_OK) {
++		panic("VEUX HMAC DRBG error %d", status);
++	}
++}
++
++static void
++veux_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
++    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
++    cckprng_getentropy getentropy, void *getentropy_arg)
++{
++	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
++	ccdrbg_factory_nisthmac(&ctx->drbg_info, &veux_prng_custom);
++	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
++	const char ps[] = "xnu veux kernel random";
++	veux_prng_check(ccdrbg_init(&ctx->drbg_info, veux_prng_state(ctx),
++	    seed_nbytes, seed, nonce_nbytes, nonce, sizeof(ps) - 1, ps));
++	veux_getentropy = getentropy;
++	veux_getentropy_arg = getentropy_arg;
++	veux_max_ngens = max_ngens;
++}
++
++static void
++veux_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
++    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy,
++    void *getentropy_arg)
++{
++	veux_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
++	    nonce_nbytes, nonce, getentropy, getentropy_arg);
++}
++
++static void
++veux_prng_initgen(__unused struct cckprng_ctx *ctx, unsigned gen_idx)
++{
++	lck_mtx_lock(&veux_prng_lock);
++	assert(gen_idx < veux_max_ngens);
++	assert(!veux_generators[gen_idx]);
++	veux_generators[gen_idx] = true;
++	lck_mtx_unlock(&veux_prng_lock);
++}
++
++static void
++veux_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
++{
++	lck_mtx_lock(&veux_prng_lock);
++	veux_prng_check(ccdrbg_reseed(&ctx->drbg_info, veux_prng_state(ctx),
++	    nbytes, seed, 0, NULL));
++	lck_mtx_unlock(&veux_prng_lock);
++}
++
++static void
++veux_prng_refresh(struct cckprng_ctx *ctx)
++{
++	/* The entropy callback also uses try-lock; refresh must not wait. */
++	if (!lck_mtx_try_lock(&veux_prng_lock)) {
++		return;
++	}
++	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
++	size_t nbytes = sizeof(entropy);
++	int32_t nsamples = veux_getentropy(&nbytes, entropy, veux_getentropy_arg);
++	if (nsamples < 0) {
++		panic("VEUX PRNG entropy health test failed");
++	}
++	if (nsamples >= 256) {
++		assert(nbytes >= SEED_SIZE && nbytes <= sizeof(entropy));
++		veux_prng_check(ccdrbg_reseed(&ctx->drbg_info, veux_prng_state(ctx),
++		    nbytes, entropy, 0, NULL));
++	}
++	cc_clear(sizeof(entropy), entropy);
++	lck_mtx_unlock(&veux_prng_lock);
++}
++
++static void
++veux_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx,
++    size_t nbytes, void *out)
++{
++	assert(nbytes <= CCKPRNG_GENERATE_MAX_NBYTES);
++	lck_mtx_lock(&veux_prng_lock);
++	assert(gen_idx < veux_max_ngens && veux_generators[gen_idx]);
++	veux_prng_check(ccdrbg_generate(&ctx->drbg_info, veux_prng_state(ctx),
++	    nbytes, out, 0, NULL));
++	lck_mtx_unlock(&veux_prng_lock);
++}
++
++__startup_func
++static void
++veux_prng_startup(void)
++{
++	/* Ensure the boot seed exists before registration erases the early DRBG. */
++	(void)early_random();
++	const struct cckprng_funcs funcs = {
++		.init = veux_prng_init,
++		.initgen = veux_prng_initgen,
++		.reseed = veux_prng_reseed,
++		.refresh = veux_prng_refresh,
++		.generate = veux_prng_generate,
++		.init_with_getentropy = veux_prng_init_with_getentropy,
++	};
++	register_and_init_prng(&veux_prng_ctx, &funcs);
++	kprintf("VEUX PRNG: HMAC-SHA256 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, veux_prng_startup);
++#endif /* VEUX */
++
+ static void read_erandom(void * buf, size_t nbytes);
+ 
+ /*
+@@ -339,12 +473,22 @@ int
+ write_random(void * buffer, u_int numbytes)
+ {
+ 	uint8_t seed[SHA256_DIGEST_LENGTH];
++#if defined(VEUX)
++	/* Hash without depending on the absent corecrypto kext's dispatch table. */
++	const struct ccdigest_info *di = &ccsha256_ltc_di;
++	ccdigest_di_decl(di, ctx);
++	ccdigest_init(di, ctx);
++	ccdigest_update(di, ctx, numbytes, buffer);
++	ccdigest_final(di, ctx, seed);
++	ccdigest_di_clear(di, ctx);
++#else
+ 	SHA256_CTX ctx;
+ 
+ 	/* hash the input to minimize the time we need to hold the lock */
+ 	SHA256_Init(&ctx);
+ 	SHA256_Update(&ctx, buffer, numbytes);
+ 	SHA256_Final(seed, &ctx);
++#endif
+ 
+ 	prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
+ 	cc_clear(sizeof(seed), seed);
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2439,22 +2439,68 @@ kmem_sizeclass_init(void)
+ 	}
+ }
+ 
++#if defined(VEUX)
++/*
++ * No corecrypto kext is loaded on VEUX yet. The kmem RNG contract permits
++ * a non-cryptographic generator and requires lock-free generation. Keep
++ * allocator RNG state per CPU/sizeclass; seed it from XNU's built-in early
++ * HMAC-SHA256 DRBG during single-CPU initialization.
++ *
++ * SplitMix64: Sebastiano Vigna, 2015, public-domain reference:
++ * https://prng.di.unimi.it/splitmix64.c
++ * This is private to kmem; it does not register or replace crypto services.
++ */
++struct veux_kmem_rng {
++	uint64_t state;
++};
++
++static uint64_t
++veux_kmem_random64(struct veux_kmem_rng *rng)
++{
++	uint64_t value = (rng->state += 0x9e3779b97f4a7c15ULL);
++	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
++	return value ^ (value >> 31);
++}
++
++static uint64_t
++veux_kmem_uniform(struct veux_kmem_rng *rng, uint64_t bound)
++{
++	assert(bound != 0);
++	/* Reject the incomplete residue interval to avoid modulo bias. */
++	const uint64_t threshold = -bound % bound;
++	uint64_t value;
++	do {
++		value = veux_kmem_random64(rng);
++	} while (value < threshold);
++	return value % bound;
++}
++#endif /* VEUX */
++
+ /*
+  * This is done during EARLY_BOOT as it needs the corecrypto module to be
+- * set up.
++ * set up on platforms that use it for allocator randomness.
+  */
+ __startup_func
+ static void
+ kmem_crypto_init(void)
+ {
++#if defined(VEUX)
++	vm_size_t ctx_size = sizeof(struct veux_kmem_rng);
++#else
+ 	vm_size_t ctx_size = crypto_random_kmem_ctx_size();
++#endif
+ 
+ 	for (uint32_t i = 0; i < KMEM_NUM_SIZECLASS; i++) {
+ 		struct kmem_sizeclass *ks = &kmem_size_array[i];
+ 
+ 		ks->ks_rng_ctx = zalloc_percpu_permanent(ctx_size, ZALIGN_PTR);
+ 		zpercpu_foreach(ctx, ks->ks_rng_ctx) {
++#if defined(VEUX)
++			((struct veux_kmem_rng *)ctx)->state = early_random();
++#else
+ 			crypto_random_kmem_init(ctx);
++#endif
+ 		}
+ 	}
+ }
+@@ -2711,17 +2757,20 @@ kmem_get_next_slot(
+ 	assert(num_slots > 0);
+ 	if (__improbable(startup_phase < STARTUP_SUB_EARLY_BOOT)) {
+ 		/*
+-		 * Use early random prior to early boot as the ks_rng_ctx requires
+-		 * the corecrypto module to be setup before it is initialized and
+-		 * used.
++		 * Use early random before the per-CPU allocator generators have
++		 * been initialized during EARLY_BOOT.
+ 		 *
+ 		 * num_slots can't be 0 as we take this path when we have more than
+ 		 * one slot left.
+ 		 */
+ 		slot_idx = kmem_get_random16((uint16_t)num_slots - 1);
+ 	} else {
++#if defined(VEUX)
++		slot_idx = veux_kmem_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots);
++#else
+ 		crypto_random_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots,
+ 		    &slot_idx);
++#endif
+ 	}
+ 
+ 	return kmem_get_nth_free_slot(meta, slot_idx, bitmap);

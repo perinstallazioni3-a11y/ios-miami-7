@@ -1,0 +1,511 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -691,6 +691,18 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* AMFI's MAC policy is built in on VEUX (bsd/kern/veux_amfi.c). */
++	extern void veux_amfi_policy_register(void);
++	veux_amfi_policy_register();
++#endif
++
++#if VEUX_HFS
++	/* HFS is built in on VEUX: register it like its kext would, before mounting root. */
++	extern void veux_hfs_register(void);
++	veux_hfs_register();
++#endif
++
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+ 	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
+@@ -921,9 +933,20 @@ bsd_init(void)
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++			/*
++			 * VEUX has no chain of trust to extend: the kernel itself is
++			 * booted unsigned and there is no Image4/AMFI, and its HFS root
++			 * cannot be a sealed volume. Report it instead of panicking.
++			 */
++			if (autherr) {
++				printf("VEUX: root volume is not authenticated (error %d); continuing unsealed\n", autherr);
++			}
++#else
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
++#endif
+ 		}
+ 	}
+ 
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -85,7 +85,7 @@ mockfs_fsnode_create(mount_t mp, uint8_t type, mockfs_fsnode_t * fsnpp)
+ 		goto done;
+ 	}
+ 
+-	*fsnpp = kalloc_type(mockfs_fsnode_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	*fsnpp = kalloc_type(struct mockfs_fsnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	(*fsnpp)->size = new_size;
+ 	(*fsnpp)->type = type;
+ 	(*fsnpp)->mnt = mp;
+@@ -154,7 +154,7 @@ mockfs_fsnode_destroy(mockfs_fsnode_t fsnp)
+ 		}
+ 	}
+ 
+-	kfree_type(mockfs_fsnode_t, fsnp);
++	kfree_type(struct mockfs_fsnode, fsnp);
+ done:
+ 	return rvalue;
+ }
+@@ -345,7 +345,8 @@ mockfs_fsnode_vnode(mockfs_fsnode_t fsnp, vnode_t * vpp)
+ 				panic("mockfs_fsvnode failed to get ubc_mem_object for a new vnode");
+ 			}
+ 
+-			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, (mockfs_mnt->mockfs_memdev_base << PAGE_SHIFT), fsnp->size);
++			/* memdev counts in 4K pages, independent of the kernel's PAGE_SHIFT. */
++			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, ((uint64_t)mockfs_mnt->mockfs_memdev_base << 12), fsnp->size);
+ 
+ 			if (rvalue) {
+ 				panic("mockfs_fsnode_vnode failed to create fictitious pages for a memory-backed device; rvalue = %d", rvalue);
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -38,6 +38,9 @@
+ #include <sys/malloc.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode_internal.h>
++#include <sys/buf.h>
++#include <mach-o/loader.h>
++#include <mach-o/fat.h>
+ 
+ static LCK_GRP_DECLARE(mockfs_mtx_grp, "mockfs-mutex");
+ 
+@@ -61,6 +64,43 @@ int mockfs_init(__unused struct vfsconf * vfsc);
+  *
+  * Returns 0 on success, or an error.
+  */
++/*
++ * mockfs_check_macho:
++ *   mockfs serves the whole root device as one executable, so it would claim
++ *   any device. Accept only a Mach-O (thin or fat) image, so that a device
++ *   holding a real filesystem is left to the next filesystem in mountroot.
++ */
++static int
++mockfs_check_macho(vnode_t rvp)
++{
++	buf_t bp = NULL;
++	uint32_t magic = 0;
++	int error;
++
++	error = (int)buf_meta_bread(rvp, 0, DEV_BSIZE, NOCRED, &bp);
++	if (!error) {
++		memcpy(&magic, (const void *)buf_dataptr(bp), sizeof(magic));
++		switch (magic) {
++		case MH_MAGIC:
++		case MH_CIGAM:
++		case MH_MAGIC_64:
++		case MH_CIGAM_64:
++		case FAT_MAGIC:
++		case FAT_CIGAM:
++			break;
++		default:
++			error = EINVAL;
++			break;
++		}
++	}
++	if (bp) {
++		/* Do not leave a DEV_BSIZE block cached for the next filesystem's reads. */
++		buf_markinvalid(bp);
++		buf_brelse(bp);
++	}
++	return error;
++}
++
+ int
+ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ {
+@@ -72,9 +112,12 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 	dk_memdev_info_t memdev_info;
+ 
+ 	/*
+-	 * TODO: Validate that the device at least LOOKS like a mach-o (has a sane header); this would prevent us
+-	 *   from causing EBADMACHO panics further along the boot path.
++	 * Validate that the device at least LOOKS like a mach-o (has a sane header); this prevents us from
++	 *   claiming devices that hold real filesystems, and from causing EBADMACHO panics further along the boot path.
+ 	 */
++	if ((rvalue = mockfs_check_macho(rvp))) {
++		return rvalue;
++	}
+ 
+ 	/*
+ 	 * There are no M_MOCKFS* definitions at the moment, just use M_TEMP.
+@@ -102,7 +145,12 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 		 * For the moment, we won't try to optimize when mi_phys is true.
+ 		 */
+ 		if (!mockfs_mount_data->mockfs_physical_memory) {
+-			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev;
++			/*
++			 * Only a physical memory device has an address the pager can map
++			 * directly; a virtual one (IOKit's RAMDisk) goes through normal
++			 * device I/O. mi_base is a physical page number only when mi_phys.
++			 */
++			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev && memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_physical_memory = memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_memdev_base = memdev_info.mi_base;
+ 			mockfs_mount_data->mockfs_memdev_size = memdev_info.mi_size;
+diff --git a/bsd/veux_hfs/core/hfs_catalog.c b/bsd/veux_hfs/core/hfs_catalog.c
+--- a/bsd/veux_hfs/core/hfs_catalog.c
++++ b/bsd/veux_hfs/core/hfs_catalog.c
+@@ -757,6 +757,22 @@ falsematch:
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX: hard links made by Linux tools lack kHFSHasLinkChainBit and every
++ * lookup of them repairs (in memory) and reports it again; the console
++ * output slows boot down. Report the first few only.
++ */
++static int
++veux_hfs_link_note(void)
++{
++	static volatile SInt32 notes;
++	return OSIncrementAtomic(&notes) < 8;
++}
++#else
++#define veux_hfs_link_note() 1
++#endif
++
+ /*
+  * cat_lookupbykey - lookup a catalog node using a cnode key
+  */
+@@ -865,7 +881,9 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int flags, u_int32_t h
+ 		if (ilink) {
+ 			/* This is a hard link and the link count bit was not set */
+ 			if (!(attrp->ca_recflags & kHFSHasLinkChainMask)) {
+-				printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
++				if (veux_hfs_link_note()) {
++					printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
++				}
+ 				attrp->ca_recflags |= kHFSHasLinkChainMask;
+ 			}
+ 		} else {
+@@ -877,12 +895,16 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int flags, u_int32_t h
+ 				(parentid != hfsmp->hfs_private_desc[DIR_HARDLINKS].cd_cnid)) {
+ 				/* This is not a hard link or inode and the link count bit was set */
+ 				if (attrp->ca_recflags & kHFSHasLinkChainMask) {
+-					printf ("hfs: clear hardlink bit on vol=%s cnid=%u\n", hfsmp->vcbVN, cnid);
++					if (veux_hfs_link_note()) {
++						printf ("hfs: clear hardlink bit on vol=%s cnid=%u\n", hfsmp->vcbVN, cnid);
++					}
+ 					attrp->ca_recflags &= ~kHFSHasLinkChainMask;
+ 				}
+ 				/* This is a regular file and the link count was more than 1 */
+ 				if (S_ISREG(attrp->ca_mode) && (attrp->ca_linkcount > 1)) {
+-					printf ("hfs: set linkcount=1 on vol=%s cnid=%u old=%u\n", hfsmp->vcbVN, cnid, attrp->ca_linkcount);
++					if (veux_hfs_link_note()) {
++						printf ("hfs: set linkcount=1 on vol=%s cnid=%u old=%u\n", hfsmp->vcbVN, cnid, attrp->ca_linkcount);
++					}
+ 					attrp->ca_linkcount = 1;
+ 				}
+ 			}
+diff --git a/bsd/veux_hfs/core/hfs_vfsutils.c b/bsd/veux_hfs/core/hfs_vfsutils.c
+--- a/bsd/veux_hfs/core/hfs_vfsutils.c
++++ b/bsd/veux_hfs/core/hfs_vfsutils.c
+@@ -202,10 +202,22 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 	/* don't mount a writable volume if its dirty, it must be cleaned by fsck_hfs */
+ 	if ((hfsmp->hfs_flags & HFS_READ_ONLY) == 0 && hfsmp->jnl == NULL &&
+ 	    (SWAP_BE32(vhp->attributes) & kHFSVolumeUnmountedMask) == 0) {
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		/*
++		 * VEUX never unmounts its root (no clean shutdown yet), and
++		 * there is no fsck_hfs before the root mount: take it anyway.
++		 */
++		if (vfs_flags(hfsmp->hfs_mp) & MNT_ROOTFS) {
++			printf("hfs_mounthfsplus: VEUX: mounting dirty non-journaled root read-write\n");
++		} else {
++#endif
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: cannot mount dirty non-journaled volumes\n");
+ 		}
+ 		return (EINVAL);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		}
++#endif
+ 	}
+ 
+ 	/* Make sure we can live with the physical block size. */
+diff --git a/bsd/veux_hfs/veux_hfs_compat.h b/bsd/veux_hfs/veux_hfs_compat.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/veux_hfs/veux_hfs_compat.h
+@@ -0,0 +1,26 @@
++/*
++ * Compile Apple's HFS kext sources inside VEUX the way the kext is built:
++ * with the kext (KPI) view of the kernel headers, and with only HFS's own
++ * kext-config.h deciding features. The kernel's -DCONFIG_* options are not
++ * visible to a kext build, so the ones HFS tests are cleared first. VEUX
++ * has no AppleKeyStore, so content protection stays off.
++ */
++#ifndef VEUX_HFS_COMPAT_H
++#define VEUX_HFS_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#undef CONFIG_PROTECT
++#undef CONFIG_SEARCHFS
++#undef CONFIG_HFS_DIRLINK
++#undef CONFIG_SECLUDED_RENAME
++#undef CONFIG_MACF
++#undef CONFIG_HFS_RBTREE
++#undef QUOTA
++#undef NAMEDSTREAMS
++#undef FIFO
++#undef HFS_COMPRESSION
++#include "core/kext-config.h"
++
++/* Built in, not a loadable kext (see veux_hfs_iokit.c). */
++#define OSKextGetCurrentLoadTag veux_hfs_current_load_tag
++#endif
+diff --git a/bsd/veux_hfs/veux_hfs_iokit.c b/bsd/veux_hfs/veux_hfs_iokit.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/veux_hfs/veux_hfs_iokit.c
+@@ -0,0 +1,132 @@
++/*
++ * Built-in replacement for HFS's IOKit glue (core/hfs_iokit.cpp and
++ * hfs_encodings/hfs_encodings_kext.cpp) on VEUX.
++ *
++ * On Apple platforms HFS is a kext: IOKit matches its IOService on
++ * IOResources and start() registers the filesystem. VEUX links HFS into
++ * the kernel instead, so bsd_init calls veux_hfs_register() right after
++ * vfsinit(), before the root filesystem is mounted. The registration is the
++ * kext's start() sequence.
++ *
++ * The helpers that query IOKit storage keep their answers for VEUX, which
++ * has no IOStorageFamily and therefore no IOMedia objects: nothing is
++ * ejectable and no media carries an external journal. The platform expert
++ * publishes no serial number. Content protection (AppleKeyStore) is not
++ * built (veux_hfs_compat.h).
++ */
++#include <libkern/OSKextLib.h>
++#include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++
++#include "hfs.h"
++#include "hfs_cnode.h"
++#include "hfs_dbg.h"
++#include "hfs_iokit.h"
++#include "hfs_encodings/hfs_encodings_internal.h"
++
++#ifndef panic_on_assert
++bool panic_on_assert;
++#endif
++
++#if DEBUG
++bool hfs_corruption_panics = true;
++#endif
++
++extern struct vnodeopv_desc hfs_vnodeop_opv_desc;
++extern struct vnodeopv_desc hfs_specop_opv_desc;
++extern struct vnodeopv_desc hfs_fifoop_opv_desc;
++extern struct vfsops hfs_vfsops;
++
++void veux_hfs_register(void);
++
++static vfstable_t veux_hfs_vfs_handle;
++
++void
++veux_hfs_register(void)
++{
++#ifndef panic_on_assert
++	panic_on_assert = PE_i_can_has_kernel_configuration() & kPEICanHasAssertions;
++#endif
++
++#if DEBUG
++	PE_parse_boot_argn("hfs_corruption_panics", &hfs_corruption_panics, sizeof(hfs_corruption_panics));
++#endif
++
++	/* The HFSEncodings kext's start(): its converters must exist before any mount. */
++	hfs_converterinit();
++
++	struct vnodeopv_desc *op_descs[] = {
++		&hfs_vnodeop_opv_desc,
++		&hfs_specop_opv_desc,
++#if FIFO
++		&hfs_fifoop_opv_desc,
++#endif
++	};
++
++#ifndef VFS_TBLVNOP_SECLUDE_RENAME
++#define VFS_TBLVNOP_SECLUDE_RENAME 0
++#endif
++
++	struct vfs_fsentry vfe = {
++		.vfe_vfsops = &hfs_vfsops,
++		.vfe_vopcnt = sizeof(op_descs) / sizeof(op_descs[0]),
++		.vfe_opvdescs = op_descs,
++		.vfe_fsname = "hfs",
++		.vfe_flags = (VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL | VFS_TBLREADDIR_EXTENDED
++		    | VFS_TBL64BITREADY | VFS_TBLVNOP_PAGEOUTV2 | VFS_TBLVNOP_PAGEINV2
++		    | VFS_TBLTHREADSAFE | VFS_TBLCANMOUNTROOT | VFS_TBLVNOP_SECLUDE_RENAME
++		    | VFS_TBLNATIVEXATTR)
++	};
++
++	int ret = vfs_fsadd(&vfe, &veux_hfs_vfs_handle);
++	if (ret) {
++		panic("VEUX HFS: vfs_fsadd failed: %d", ret);
++	}
++
++	hfs_init_zones();
++	hfs_sysctl_register();
++
++	uint32_t num_cpus;
++	size_t sz = sizeof(num_cpus);
++
++	if (sysctlbyname("hw.physicalcpu", &num_cpus, &sz, NULL, 0) == 0) {
++		if ((2 * num_cpus) > MAX_CACHED_ORIGINS_DEFAULT) {
++			_hfs_max_origins = 2 * num_cpus;
++			_hfs_max_file_origins = 2 * num_cpus;
++		} else if ((2 * num_cpus) > MAX_CACHED_FILE_ORIGINS_DEFAULT) {
++			_hfs_max_file_origins = 2 * num_cpus;
++		}
++	}
++
++	printf("VEUX HFS: hfs-627.100.6 registered\n");
++}
++
++/* Built in, not a loadable kext: there is no kext to retain per mount. */
++OSKextLoadTag
++veux_hfs_current_load_tag(void)
++{
++	return kOSKextInvalidLoadTag;
++}
++
++int
++hfs_is_ejectable(__unused const char *cdev_name)
++{
++	return 0;
++}
++
++void
++hfs_iterate_media_with_content(__unused const char *content_uuid_cstring,
++    __unused int (*func)(const char *bsd_name, const char *uuid_str, void *arg),
++    __unused void *arg)
++{
++}
++
++kern_return_t
++hfs_get_platform_serial_number(char *serial_number_str, uint32_t len)
++{
++	if (len < 1) {
++		return 0;
++	}
++	serial_number_str[0] = '\0';
++	return KERN_NOT_SUPPORTED;
++}
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4459,6 +4459,20 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+ 					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 				}
+ 			}
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++			/*
++			 * VEUX: HFS has no RENAME_SWAP, which Foundation's atomic
++			 * writes use (usermanagerd: "Failed to atomically swap writing
++			 * file: Operation not supported"). Swapping two regular files
++			 * on one volume is what exchangedata does: each name ends up
++			 * with the other file's data and attributes.
++			 */
++			if (_err == ENOTSUP && flags == VFS_RENAME_SWAP && *tvpp != NULLVP &&
++			    vnode_isreg(*fvpp) && vnode_isreg(*tvpp) &&
++			    vnode_mount(*fvpp) == vnode_mount(*tvpp)) {
++				_err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);
++			}
++#endif
+ 		} else {
+ 			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 		}
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1257,6 +1257,19 @@ vfs_mountroot(void)
+ 
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		/*
++		 * VEUX has no data volume: /private/var lives on the root, so
++		 * it is mounted read-write from the start (boot-arg rootrw=0: read-only).
++		 */
++		{
++			uint32_t rootrw = 1;
++			(void)PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw));
++			if (rootrw) {
++				mp->mnt_flag &= ~MNT_RDONLY;
++			}
++		}
++#endif
+ 
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+@@ -11021,7 +11034,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+ 	uio_t auio = NULL;
+ 	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
+ 	int open_flag = 0, full_erase_flag = 0;
+-	uio_stackbuf_t uio_buf[UIO_SIZEOF(1)];
++	UIO_STACKBUF(uio_buf, 1);
+ 	char *rbuf = NULL;
+ 	void *dir_pos;
+ 	void *dir_end;
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5126,7 +5126,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if !defined(ARM64_BOARD_CONFIG_VEUX)
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5135,6 +5137,13 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	}
+ 	UNLOCKNOTIFY();
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX has no IOStorageFamily: without the IOMedia class no media exists to unhide. */
++	if (!iomediaClass) {
++		wasHiding = false;
++	}
++#endif
++
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+ 	if (wasHiding) {
+@@ -5179,7 +5188,17 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/*
++	 * VEUX has no IOStorageFamily, so no service can be a block storage
++	 * driver: the root (e.g. a RAM disk) is not block media, as for image boot.
++	 */
++	if (!ioblockstoragedriverClass) {
++		root = NULL;
++	}
++#else
+ 	assert(ioblockstoragedriverClass);
++#endif
+ 
+ 	while (root) {
+ 		if (root->metaCast(ioblockstoragedriverClass)) {

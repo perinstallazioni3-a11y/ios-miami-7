@@ -1,0 +1,1840 @@
+diff --git a/bsd/dev/veux_fat.c b/bsd/dev/veux_fat.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_fat.c
+@@ -0,0 +1,227 @@
++/*
++ * veux: read-only FAT16 reader for the phone's firmware partitions (modem_a: FAT16, 4096-byte
++ * sectors, files under /image with long names such as modem.b26 or wlanmdsp.mbn). Reads go through
++ * veux_ufs_read_part(), which never writes. One volume at a time; callers are serialized by the
++ * firmware threads (one at a time). Logged "VEUX FAT:".
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <string.h>
++
++int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++
++static struct {
++	char part[36];
++	uint32_t bps, spc, cluster_bytes, root_off, root_bytes, data_off, nclusters;
++	uint16_t fat[0x10000];		/* the whole FAT16, at most 64K entries */
++} fv;
++
++static uint8_t dirbuf[256 * 1024];
++
++int
++veux_fat_open(const char *part)
++{
++	uint8_t bs[512];
++	int err = veux_ufs_read_part(part, 0, bs, sizeof(bs));
++	if (err) {
++		printf("VEUX FAT: %s: boot sector not read (%d)\n", part, err);
++		return err;
++	}
++	uint32_t bps = bs[11] | bs[12] << 8, spc = bs[13], rsv = bs[14] | bs[15] << 8, nfat = bs[16];
++	uint32_t rootent = bs[17] | bs[18] << 8, fatsz = bs[22] | bs[23] << 8;
++	uint32_t tot = bs[19] | bs[20] << 8;
++	if (!tot) {
++		tot = bs[32] | bs[33] << 8 | bs[34] << 16 | (uint32_t)bs[35] << 24;
++	}
++	if (bs[510] != 0x55 || bs[511] != 0xaa || bps < 512 || bps > 4096 || !spc || !nfat || !fatsz || !rootent ||
++	    fatsz * bps > sizeof(fv.fat)) {
++		printf("VEUX FAT: %s: not a FAT16 volume this reader handles (bps %u spc %u fatsz %u root %u)\n", part, bps,
++		    spc, fatsz, rootent);
++		return EINVAL;
++	}
++	fv.bps = bps;
++	fv.spc = spc;
++	fv.cluster_bytes = bps * spc;
++	fv.root_off = (rsv + nfat * fatsz) * bps;
++	fv.root_bytes = rootent * 32;
++	fv.data_off = fv.root_off + ((fv.root_bytes + bps - 1) / bps) * bps;
++	fv.nclusters = (tot * bps - fv.data_off) / fv.cluster_bytes;
++	err = veux_ufs_read_part(part, (uint64_t)rsv * bps, fv.fat, fatsz * bps);
++	if (err) {
++		printf("VEUX FAT: %s: FAT not read (%d)\n", part, err);
++		return err;
++	}
++	strlcpy(fv.part, part, sizeof(fv.part));
++	printf("VEUX FAT: %s: FAT16, %u-byte clusters, %u clusters\n", part, fv.cluster_bytes, fv.nclusters);
++	return 0;
++}
++
++static bool
++cluster_ok(uint32_t c)
++{
++	return c >= 2 && c < fv.nclusters + 2;
++}
++
++/* Read a whole cluster chain (a directory) into dirbuf; returns bytes read. */
++static uint32_t
++read_chain(uint32_t c)
++{
++	uint32_t n = 0;
++	for (unsigned guard = 0; cluster_ok(c) && guard < 0x10000 && n + fv.cluster_bytes <= sizeof(dirbuf); guard++) {
++		if (veux_ufs_read_part(fv.part, fv.data_off + (uint64_t)(c - 2) * fv.cluster_bytes, dirbuf + n,
++		    fv.cluster_bytes)) {
++			break;
++		}
++		n += fv.cluster_bytes;
++		c = fv.fat[c];
++	}
++	return n;
++}
++
++static char
++lower(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
++}
++
++static bool
++name_eq(const char *a, const char *b, size_t blen)
++{
++	size_t i;
++	for (i = 0; i < blen && a[i]; i++) {
++		if (lower(a[i]) != lower(b[i])) {
++			return false;
++		}
++	}
++	return i == blen && a[i] == 0;
++}
++
++/* Find name (length nlen) in the directory held in dirbuf[0, len). */
++static bool
++dir_find(uint32_t len, const char *name, size_t nlen, uint32_t *cluster, uint32_t *size, bool *isdir)
++{
++	char lfn[256];
++	bool have_lfn = false;
++	for (uint32_t o = 0; o + 32 <= len; o += 32) {
++		const uint8_t *d = dirbuf + o;
++		if (d[0] == 0) {
++			break;
++		}
++		if (d[0] == 0xe5) {
++			have_lfn = false;
++			continue;
++		}
++		if (d[11] == 0x0f) {
++			unsigned seq = d[0] & 0x1f;
++			if (d[0] & 0x40) {
++				bzero(lfn, sizeof(lfn));
++			}
++			static const uint8_t pos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++			for (unsigned k = 0; k < 13 && seq >= 1 && (seq - 1) * 13 + k < sizeof(lfn) - 1; k++) {
++				uint16_t ch = d[pos[k]] | d[pos[k] + 1] << 8;
++				lfn[(seq - 1) * 13 + k] = (ch == 0 || ch == 0xffff) ? 0 : (ch < 0x80 ? (char)ch : '?');
++			}
++			have_lfn = true;
++			continue;
++		}
++		if (d[11] & 0x08) {	/* volume label */
++			have_lfn = false;
++			continue;
++		}
++		char sfn[13];
++		unsigned k = 0;
++		for (unsigned i = 0; i < 8 && d[i] != ' '; i++) {
++			sfn[k++] = (char)d[i];
++		}
++		if (d[8] != ' ') {
++			sfn[k++] = '.';
++			for (unsigned i = 8; i < 11 && d[i] != ' '; i++) {
++				sfn[k++] = (char)d[i];
++			}
++		}
++		sfn[k] = 0;
++		bool match = (have_lfn && name_eq(lfn, name, nlen)) || name_eq(sfn, name, nlen);
++		have_lfn = false;
++		if (match) {
++			*cluster = d[26] | d[27] << 8;
++			*size = d[28] | d[29] << 8 | d[30] << 16 | (uint32_t)d[31] << 24;
++			*isdir = (d[11] & 0x10) != 0;
++			return true;
++		}
++	}
++	return false;
++}
++
++int
++veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size)
++{
++	if (!fv.part[0]) {
++		return ENXIO;
++	}
++	if (fv.root_bytes > sizeof(dirbuf) || veux_ufs_read_part(fv.part, fv.root_off, dirbuf, fv.root_bytes)) {
++		return EIO;
++	}
++	uint32_t len = fv.root_bytes;
++	const char *p = path;
++	for (;;) {
++		const char *slash = strchr(p, '/');
++		size_t nlen = slash ? (size_t)(slash - p) : strlen(p);
++		bool isdir = false;
++		if (!dir_find(len, p, nlen, cluster, size, &isdir)) {
++			return ENOENT;
++		}
++		if (!slash) {
++			return isdir ? EISDIR : 0;
++		}
++		if (!isdir) {
++			return ENOTDIR;
++		}
++		len = read_chain(*cluster);
++		p = slash + 1;
++	}
++}
++
++int
++veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len)
++{
++	if (off > size || len > size - off) {
++		return EINVAL;
++	}
++	uint32_t c = cluster;
++	for (uint32_t skip = off / fv.cluster_bytes; skip && cluster_ok(c); skip--) {
++		c = fv.fat[c];
++	}
++	uint32_t in = off % fv.cluster_bytes, done = 0;
++	while (done < len) {
++		if (!cluster_ok(c)) {
++			return EIO;
++		}
++		/* Join clusters that follow each other on disk into one read. */
++		uint32_t run = 1, first = c;
++		while (fv.fat[c] == c + 1 && (run + 1) * fv.cluster_bytes - in < len - done + fv.cluster_bytes &&
++		    run < 256) {
++			c = fv.fat[c];
++			run++;
++		}
++		uint32_t n = run * fv.cluster_bytes - in;
++		if (n > len - done) {
++			n = len - done;
++		}
++		int err = veux_ufs_read_part(fv.part, fv.data_off + (uint64_t)(first - 2) * fv.cluster_bytes + in,
++		    (uint8_t *)dst + done, n);
++		if (err) {
++			return err;
++		}
++		done += n;
++		in = 0;
++		c = fv.fat[c];
++	}
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_scm.c
+@@ -0,0 +1,648 @@
++/*
++ * veux SCM, step 1: READ-ONLY questions to TrustZone over Qualcomm's SCM calls, as Linux
++ * drivers/firmware/qcom/qcom_scm.c and qcom_scm-smc.c make them (SMCCC, owner SIP: function id
++ * (1 << 30) | (2 << 24) | (service << 8) | command, bit 31 for a fast call; x1 the argument
++ * description, x2.. the arguments; x0 back 0 for success, x1.. the results).
++ *
++ * The PAS (peripheral authentication service, service 2) loads and starts the coprocessors from
++ * their signed firmware: the modem (PAS id 4; on holi it runs Wi-Fi and GNSS too), the ADSP
++ * (id 1; it owns the motion sensors' I3C bus), the GPU's zap shader (id 13; it takes the GPU out
++ * of its secure mode). This step only asks which calls are there (INFO IS_CALL_AVAIL) and which
++ * peripherals the PAS knows (PAS IS_SUPPORTED), and logs "VEUX SCM:". Boot-arg veuxscm=0 skips it.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include <kern/thread.h>
++#include <pexpert/device_tree.h>
++#include <vm/pmap.h>
++#include <machine/memory_types.h>
++extern vm_map_address_t pmap_map(vm_map_address_t, vm_offset_t, vm_offset_t, vm_prot_t, unsigned int);
++
++void veux_scm_probe(void);
++bool veux_pas_load(const char *name, uint64_t pas_id, const uint8_t *image, uint32_t size, uint64_t region_pa,
++    uint32_t region_size);
++uint64_t veux_scm_call(bool fast, uint32_t svc, uint32_t cmd, uint32_t nargs, const uint64_t *args, uint64_t res[3]);
++
++#define SCM_SVC_PIL             0x02u
++#define SCM_PIL_INIT_IMAGE      0x01u
++#define SCM_PIL_MEM_SETUP       0x02u
++#define SCM_PIL_AUTH_AND_RESET  0x05u
++#define SCM_PIL_SHUTDOWN        0x06u
++#define SCM_PIL_IS_SUPPORTED    0x07u
++#define SCM_SVC_INFO            0x06u
++#define SCM_INFO_IS_CALL_AVAIL  0x01u
++
++static uint32_t
++scm_fnid(bool fast, uint32_t svc, uint32_t cmd)
++{
++	return (fast ? (1u << 31) : 0u) | (1u << 30) | (2u << 24) | ((svc & 0xffu) << 8) | (cmd & 0xffu);
++}
++
++/* One SCM call; returns x0 (0 = success), results in res. Arguments are all values (no buffers). */
++uint64_t
++veux_scm_call(bool fast, uint32_t svc, uint32_t cmd, uint32_t nargs, const uint64_t *args, uint64_t res[3])
++{
++	register uint64_t x0 __asm__("x0") = scm_fnid(fast, svc, cmd);
++	register uint64_t x1 __asm__("x1") = nargs & 0xfu;	/* QCOM_SCM_ARGS(n): all values */
++	register uint64_t x2 __asm__("x2") = nargs > 0 ? args[0] : 0;
++	register uint64_t x3 __asm__("x3") = nargs > 1 ? args[1] : 0;
++	register uint64_t x4 __asm__("x4") = nargs > 2 ? args[2] : 0;
++	register uint64_t x5 __asm__("x5") = nargs > 3 ? args[3] : 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6) : :
++	    "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	if (res) {
++		res[0] = x1;
++		res[1] = x2;
++		res[2] = x3;
++	}
++	return x0;
++}
++
++static void
++scm_avail(const char *name, uint32_t svc, uint32_t cmd)
++{
++	uint64_t a = (2u << 24) | ((svc & 0xffu) << 8) | (cmd & 0xffu), r[3];
++	uint64_t rc = veux_scm_call(true, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, 1, &a, r);
++	printf("VEUX SCM: call %s (svc %#x cmd %#x): rc %lld avail %llu\n", name, svc, cmd, (long long)rc, r[0]);
++}
++
++void
++veux_scm_probe(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("veuxscm", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	scm_avail("is_call_avail", SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL);
++	scm_avail("pas_init_image", SCM_SVC_PIL, SCM_PIL_INIT_IMAGE);
++	scm_avail("pas_mem_setup", SCM_SVC_PIL, SCM_PIL_MEM_SETUP);
++	scm_avail("pas_auth_and_reset", SCM_SVC_PIL, SCM_PIL_AUTH_AND_RESET);
++	scm_avail("pas_shutdown", SCM_SVC_PIL, SCM_PIL_SHUTDOWN);
++	scm_avail("pas_is_supported", SCM_SVC_PIL, SCM_PIL_IS_SUPPORTED);
++	static const struct { const char *name; uint64_t id; } pas[] = {
++		{"adsp", 1}, {"modem", 4}, {"wpss", 6}, {"gpu zap", 13}, {"cdsp", 18},
++	};
++	for (unsigned i = 0; i < sizeof(pas) / sizeof(pas[0]); i++) {
++		uint64_t r[3];
++		uint64_t rc = veux_scm_call(false, SCM_SVC_PIL, SCM_PIL_IS_SUPPORTED, 1, &pas[i].id, r);
++		printf("VEUX SCM: pas %s (id %llu): rc %lld supported %llu\n", pas[i].name, pas[i].id,
++		    (long long)rc, r[0]);
++	}
++}
++
++/*
++ * SCM call with an argument description (Linux QCOM_SCM_ARGS: count in bits 0-3, then 2 bits of
++ * type per argument from bit 4: 0 value, 1 read-only buffer, 2 read-write buffer). A call TrustZone
++ * interrupts (x0 = 1, QCOM_SCM_INTERRUPTED) is resumed as Linux's __scm_smc_do_quirk does: again
++ * with x0 = 1 and the session x6 it gave back.
++ */
++static uint64_t
++scm_call_info(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uint64_t res[3])
++{
++	uint64_t a0 = scm_fnid(false, svc, cmd), a6 = 0;
++	for (unsigned tries = 0;; tries++) {
++		register uint64_t x0 __asm__("x0") = a0;
++		register uint64_t x1 __asm__("x1") = arginfo;
++		register uint64_t x2 __asm__("x2") = nargs > 0 ? args[0] : 0;
++		register uint64_t x3 __asm__("x3") = nargs > 1 ? args[1] : 0;
++		register uint64_t x4 __asm__("x4") = nargs > 2 ? args[2] : 0;
++		register uint64_t x5 __asm__("x5") = nargs > 3 ? args[3] : 0;
++		register uint64_t x6 __asm__("x6") = a6;
++		__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6) : :
++		    "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		if (x0 == 1 && tries < 100000) {
++			a0 = 1;
++			a6 = x6;
++			continue;
++		}
++		if (res) {
++			res[0] = x1;
++			res[1] = x2;
++			res[2] = x3;
++		}
++		if (tries) {
++			printf("VEUX SCM: svc %#x cmd %#x resumed %u times\n", svc, cmd, tries);
++		}
++		return x0;
++	}
++}
++
++extern void *veux_gpu_alloc(uint32_t size, uint64_t *gpu_addr);
++extern void IOSleep(unsigned int milliseconds);
++
++/* A pause between the steps of a load, so the log on disk (ufslogsecs=1) shows the last one reached. */
++static void
++pas_pause(void)
++{
++	IOSleep(2000);
++}
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++struct elf32_phdr_v {
++	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
++};
++
++/*
++ * Load and start a peripheral's firmware through TrustZone, as Linux qcom_mdt_load() and
++ * qcom_q6v5_pas do: (1) metadata = ELF header and program headers, then the hash segment, in
++ * physically contiguous memory -> PAS INIT_IMAGE; (2) PAS MEM_SETUP of the reserved region when a
++ * segment is relocatable; (3) every loadable segment copied into the region at its address minus the
++ * lowest one, the rest of its memory size zeroed; (4) PAS AUTH_AND_RESET: TrustZone checks the
++ * signatures and starts it. image is the whole ELF (mkpayload joins NAME.mdt and NAME.bNN).
++ */
++bool
++veux_pas_load(const char *name, uint64_t pas_id, const uint8_t *image, uint32_t size, uint64_t region_pa,
++    uint32_t region_size)
++{
++	if (size < 0x34 || memcmp(image, "\x7f" "ELF", 4) != 0 || image[4] != 1) {
++		printf("VEUX PAS: %s: not a 32-bit ELF\n", name);
++		return false;
++	}
++	uint32_t phoff = *(const uint32_t *)(image + 0x1c);
++	uint16_t phentsize = *(const uint16_t *)(image + 0x2a), phnum = *(const uint16_t *)(image + 0x2c);
++	if (phentsize != sizeof(struct elf32_phdr_v) || phnum == 0 || phoff + phnum * phentsize > size) {
++		printf("VEUX PAS: %s: bad program headers\n", name);
++		return false;
++	}
++	const struct elf32_phdr_v *ph = (const struct elf32_phdr_v *)(image + phoff);
++	uint32_t ehdr_size = phoff + phnum * phentsize, hash_off = 0, hash_size = 0;
++	uint64_t min_addr = ~0ull, max_addr = 0;
++	bool relocatable = false;
++	for (unsigned i = 0; i < phnum; i++) {
++		if ((ph[i].flags & (7u << 24)) == (2u << 24)) {		/* QCOM_MDT_TYPE_HASH */
++			hash_off = ph[i].offset;
++			hash_size = ph[i].filesz;
++		}
++		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == (2u << 24)) {
++			continue;
++		}
++		if (ph[i].flags & (1u << 27)) {				/* QCOM_MDT_RELOCATABLE */
++			relocatable = true;
++		}
++		if (ph[i].paddr < min_addr) {
++			min_addr = ph[i].paddr;
++		}
++		if ((uint64_t)ph[i].paddr + ph[i].memsz > max_addr) {
++			max_addr = (uint64_t)ph[i].paddr + ph[i].memsz;
++		}
++	}
++	if (hash_size == 0 || hash_off + hash_size > size || min_addr > max_addr ||
++	    (relocatable && max_addr - min_addr > region_size)) {
++		printf("VEUX PAS: %s: no hash segment or segments outside the region\n", name);
++		return false;
++	}
++	printf("VEUX PAS: %s: %u program headers, hash %u bytes, %s, addresses %#llx-%#llx\n", name, phnum, hash_size,
++	    relocatable ? "relocatable" : "fixed", min_addr, max_addr);
++	pas_pause();
++	uint64_t meta_pa;
++	uint8_t *meta = (uint8_t *)veux_gpu_alloc(ehdr_size + hash_size, &meta_pa);
++	if (meta == NULL) {
++		printf("VEUX PAS: %s: no memory for the metadata\n", name);
++		return false;
++	}
++	memcpy(meta, image, ehdr_size);
++	memcpy(meta + ehdr_size, image + hash_off, hash_size);
++	flush_dcache((vm_offset_t)meta, ehdr_size + hash_size, 0);
++	uint64_t r[3], a[3];
++	printf("VEUX PAS: %s: calling init image\n", name);
++	pas_pause();
++	a[0] = pas_id;
++	a[1] = meta_pa;
++	uint64_t rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_INIT_IMAGE, 2u | (2u << 6), a, 2, r);
++	printf("VEUX PAS: %s: init image (metadata %u bytes at %#llx): rc %lld result %#llx\n", name,
++	    ehdr_size + hash_size, meta_pa, (long long)rc, r[0]);
++	if (rc != 0 || r[0] != 0) {
++		return false;
++	}
++	if (relocatable) {
++		pas_pause();
++		a[0] = pas_id;
++		a[1] = region_pa;
++		a[2] = region_size;
++		rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_MEM_SETUP, 3u, a, 3, r);
++		printf("VEUX PAS: %s: mem setup %#llx size %#x: rc %lld result %#llx\n", name, region_pa,
++		    region_size, (long long)rc, r[0]);
++		if (rc != 0 || r[0] != 0) {
++			return false;
++		}
++	}
++	printf("VEUX PAS: %s: copying the segments\n", name);
++	pas_pause();
++	vm_offset_t region = ml_io_map((vm_offset_t)region_pa, region_size);
++	if (!region) {
++		printf("VEUX PAS: %s: region mapping failed\n", name);
++		return false;
++	}
++	for (unsigned i = 0; i < phnum; i++) {
++		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == (2u << 24)) {
++			continue;
++		}
++		uint64_t off = relocatable ? ph[i].paddr - min_addr : ph[i].paddr - region_pa;
++		if (off + ph[i].memsz > region_size || ph[i].offset + ph[i].filesz > size) {
++			printf("VEUX PAS: %s: segment %u outside the region or the image\n", name, i);
++			return false;
++		}
++		/* Words where possible (megabytes for the ADSP), into device memory. */
++		volatile uint8_t *dst = (volatile uint8_t *)(region + off);
++		uint32_t b = 0;
++		if (((off | ph[i].offset) & 3u) == 0) {
++			for (; b + 4 <= ph[i].filesz; b += 4) {
++				*(volatile uint32_t *)(dst + b) = *(const uint32_t *)(image + ph[i].offset + b);
++			}
++		}
++		for (; b < ph[i].memsz; b++) {
++			dst[b] = b < ph[i].filesz ? image[ph[i].offset + b] : 0;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX PAS: %s: segments copied, calling auth and reset\n", name);
++	pas_pause();
++	a[0] = pas_id;
++	rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_AUTH_AND_RESET, 1u, a, 1, r);
++	printf("VEUX PAS: %s: auth and reset: rc %lld result %#llx\n", name, (long long)rc, r[0]);
++	return rc == 0 && r[0] == 0;
++}
++
++/*
++ * The ADSP (started when mkpayload --adspfw gave its firmware; veuxadsp=0 off): it owns the motion sensors' I3C bus and answers for them (the
++ * sensors service over QMI). Its firmware is the phone's own image/adsp.mdt/.bNN from the modem
++ * partition (never committed), joined by mkpayload --adspfw into ADT /chosen veux-adsp-fw; vendor
++ * DT: PAS id 1, reserved region adsp 0x86700000, 0x2c00000. Linux also votes the LPI CX/MX rails
++ * through the RPM while it boots (proxy votes): that is not possible yet, so this shows how far
++ * TrustZone and the ADSP go without them. 120 s after boot, logged "VEUX PAS: adsp".
++ */
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++void veux_adsp_start(void);
++void veux_smem_dump(const char *when);
++void veux_smp2p_adsp(void);
++
++static volatile bool veux_adsp_finished;
++extern bool veux_gpu_ready(void);
++static void adsp_body(void);
++
++/*
++ * (step 37) Not a fixed 120 s any more: after the GPU's own bring-up (veux_gpu_ready: its first command buffer went
++ * through; on the phone, 10/12/2026, at 30 s the load ran next to that bring-up and the kernel panicked before
++ * TrustZone's first answer), at least 15 s after boot, at most 120 s. The modem then follows the ADSP at once instead
++ * of at 180 s, so Wi-Fi comes up about a minute after boot instead of three. veuxdspwait=1: the old 120 s / 180 s.
++ */
++static int
++dsp_old_timing(void)
++{
++	int v = 0;
++	(void)PE_parse_boot_argn("veuxdspwait", &v, sizeof(v));
++	return v;
++}
++
++static void
++adsp_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	if (dsp_old_timing()) {
++		IOSleep(120000);
++	} else {
++		IOSleep(15000);
++		for (unsigned t = 15; t < 120 && !veux_gpu_ready(); t++) {
++			IOSleep(1000);
++		}
++		IOSleep(3000);
++	}
++	printf("VEUX PAS: ADSP start now\n");
++	adsp_body();
++	veux_adsp_finished = true;
++}
++
++static void
++adsp_body(void)
++{
++	DTEntry chosen;
++	void const *fw = NULL;
++	unsigned int fwsize = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "veux-adsp-fw", &fw, &fwsize) != kSuccess) {
++		printf("VEUX PAS: adsp: no firmware in the ADT (mkpayload --adspfw)\n");
++		return;
++	}
++	veux_smem_dump("before adsp");
++	printf("VEUX PAS: adsp: loading %u bytes\n", fwsize);
++	IOSleep(3000);
++	bool ok = veux_pas_load("adsp", 1, (const uint8_t *)fw, fwsize, 0x86700000ull, 0x2c00000u);
++	printf("VEUX PAS: adsp %s\n", ok ? "started by TrustZone" : "NOT started");
++	/* On the phone (10/12/2026) the ADSP then made its SMP2P item 443 with no entries: answer it. */
++	if (ok) {
++		IOSleep(2000);
++		veux_smp2p_adsp();
++	}
++}
++
++void
++veux_adsp_start(void)
++{
++	int on = 1;	/* the thread itself stops when mkpayload.py --adspfw gave no firmware; veuxadsp=0 off */
++	(void)PE_parse_boot_argn("veuxadsp", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(adsp_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
++/*
++ * The modem (boot-arg veuxmodem=1): it runs the Wi-Fi firmware (wlanmdsp.mbn) and GNSS. Its firmware
++ * is 95 MB of files in the phone's own modem_a partition (FAT16, /image/modem.mdt and modem.b00-b34):
++ * read there through veux_fat.c, never copied anywhere else. Vendor DT: PAS id 4, reserved region
++ * mpss_wlan 0x8b800000, 0x10000000 (the image's segments span exactly 0x8b800000-0x9b800000). The
++ * region is written through one 4 MiB window moved with pmap_remove/pmap_map (the IO map space
++ * cannot hold 256 MiB, and ml_io_unmap frees from the wrong map). Logged "VEUX PAS: modem".
++ */
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++void veux_smp2p_modem(void);
++
++#define WIN_SIZE (4u << 20)
++static uint8_t fw_chunk[1u << 20];
++static vm_offset_t win_va;
++static uint64_t win_pa = ~0ull;
++
++/* Map the 4 MiB window over the region at pa (4 MiB aligned). */
++static bool
++win_move(uint64_t pa)
++{
++	if (pa == win_pa) {
++		return true;
++	}
++	if (!win_va) {
++		win_va = ml_io_map((vm_offset_t)pa, WIN_SIZE);
++		if (!win_va) {
++			return false;
++		}
++	} else {
++		pmap_remove(kernel_pmap, win_va, win_va + WIN_SIZE);
++		pmap_map(win_va, (vm_offset_t)pa, (vm_offset_t)(pa + WIN_SIZE), VM_PROT_READ | VM_PROT_WRITE, VM_WIMG_IO);
++	}
++	win_pa = pa;
++	return true;
++}
++
++/* Write n bytes (src, or zeros when src is NULL) at physical address pa. */
++static bool
++phys_write(uint64_t pa, const uint8_t *src, uint32_t n)
++{
++	while (n) {
++		uint64_t base = pa & ~(uint64_t)(WIN_SIZE - 1);
++		if (!win_move(base)) {
++			return false;
++		}
++		uint32_t in = (uint32_t)(pa - base), k = WIN_SIZE - in < n ? WIN_SIZE - in : n;
++		volatile uint8_t *d = (volatile uint8_t *)(win_va + in);
++		uint32_t b = 0;
++		if (((in | (uintptr_t)src) & 3u) == 0) {
++			for (; b + 4 <= k; b += 4) {
++				*(volatile uint32_t *)(d + b) = src ? *(const uint32_t *)(src + b) : 0;
++			}
++		}
++		for (; b < k; b++) {
++			d[b] = src ? src[b] : 0;
++		}
++		pa += k;
++		if (src) {
++			src += k;
++		}
++		n -= k;
++	}
++	return true;
++}
++
++static bool
++fat_file(const char *path, uint32_t *cl, uint32_t *size)
++{
++	int err = veux_fat_lookup(path, cl, size);
++	if (err) {
++		printf("VEUX PAS: %s: not found in the partition (%d)\n", path, err);
++	}
++	return err == 0;
++}
++
++static bool
++veux_pas_load_fat(const char *name, uint64_t pas_id, const char *part, uint64_t region_pa, uint32_t region_size)
++{
++	char path[48];
++	uint32_t cl, size;
++	if (veux_fat_open(part)) {
++		return false;
++	}
++	snprintf(path, sizeof(path), "image/%s.mdt", name);
++	if (!fat_file(path, &cl, &size) || size > sizeof(fw_chunk)) {
++		return false;
++	}
++	if (veux_fat_read(cl, size, 0, fw_chunk, size)) {
++		printf("VEUX PAS: %s: read failed\n", path);
++		return false;
++	}
++	const uint8_t *mdt = fw_chunk;
++	if (size < 0x34 || memcmp(mdt, "\x7f" "ELF", 4) != 0 || mdt[4] != 1) {
++		printf("VEUX PAS: %s: not a 32-bit ELF\n", name);
++		return false;
++	}
++	uint32_t phoff = *(const uint32_t *)(mdt + 0x1c);
++	uint16_t phnum = *(const uint16_t *)(mdt + 0x2c);
++	if (*(const uint16_t *)(mdt + 0x2a) != sizeof(struct elf32_phdr_v) || phnum == 0 || phnum > 128 ||
++	    phoff + phnum * sizeof(struct elf32_phdr_v) > size) {
++		printf("VEUX PAS: %s: bad program headers\n", name);
++		return false;
++	}
++	static struct elf32_phdr_v ph[128];
++	memcpy(ph, mdt + phoff, phnum * sizeof(struct elf32_phdr_v));
++	uint32_t ehdr_size = phoff + phnum * (uint32_t)sizeof(struct elf32_phdr_v), hash_off = 0, hash_size = 0;
++	int hash_seg = -1;
++	uint64_t min_addr = ~0ull, max_addr = 0;
++	bool relocatable = false;
++	for (unsigned i = 0; i < phnum; i++) {
++		if ((ph[i].flags & (7u << 24)) == (2u << 24)) {
++			hash_off = ph[i].offset;
++			hash_size = ph[i].filesz;
++			hash_seg = (int)i;
++		}
++		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == (2u << 24)) {
++			continue;
++		}
++		relocatable |= (ph[i].flags & (1u << 27)) != 0;
++		min_addr = ph[i].paddr < min_addr ? ph[i].paddr : min_addr;
++		max_addr = (uint64_t)ph[i].paddr + ph[i].memsz > max_addr ? (uint64_t)ph[i].paddr + ph[i].memsz : max_addr;
++	}
++	if (hash_seg < 0 || hash_size == 0 || min_addr > max_addr || max_addr - min_addr > region_size) {
++		printf("VEUX PAS: %s: no hash segment or segments outside the region\n", name);
++		return false;
++	}
++	printf("VEUX PAS: %s: %u program headers, hash %u bytes, %s, addresses %#llx-%#llx\n", name, phnum, hash_size,
++	    relocatable ? "relocatable" : "fixed", min_addr, max_addr);
++	uint64_t meta_pa;
++	uint8_t *meta = (uint8_t *)veux_gpu_alloc(ehdr_size + hash_size, &meta_pa);
++	if (meta == NULL) {
++		printf("VEUX PAS: %s: no memory for the metadata\n", name);
++		return false;
++	}
++	memcpy(meta, mdt, ehdr_size);
++	if (hash_off + hash_size <= size) {
++		memcpy(meta + ehdr_size, mdt + hash_off, hash_size);	/* the hash is in the .mdt */
++	} else {
++		snprintf(path, sizeof(path), "image/%s.b%02d", name, hash_seg);
++		if (!fat_file(path, &cl, &size) || size < hash_size || veux_fat_read(cl, size, 0, meta + ehdr_size, hash_size)) {
++			return false;
++		}
++	}
++	flush_dcache((vm_offset_t)meta, ehdr_size + hash_size, 0);
++	uint64_t r[3], a[3];
++	pas_pause();
++	a[0] = pas_id;
++	a[1] = meta_pa;
++	uint64_t rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_INIT_IMAGE, 2u | (2u << 6), a, 2, r);
++	printf("VEUX PAS: %s: init image (metadata %u bytes): rc %lld result %#llx\n", name, ehdr_size + hash_size,
++	    (long long)rc, r[0]);
++	if (rc != 0 || r[0] != 0) {
++		return false;
++	}
++	if (relocatable) {
++		a[0] = pas_id;
++		a[1] = region_pa;
++		a[2] = region_size;
++		rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_MEM_SETUP, 3u, a, 3, r);
++		printf("VEUX PAS: %s: mem setup %#llx size %#x: rc %lld result %#llx\n", name, region_pa, region_size,
++		    (long long)rc, r[0]);
++		if (rc != 0 || r[0] != 0) {
++			return false;
++		}
++	}
++	uint64_t copied = 0;
++	for (unsigned i = 0; i < phnum; i++) {
++		if (ph[i].type != 1 || ph[i].memsz == 0 || (ph[i].flags & (7u << 24)) == (2u << 24)) {
++			continue;
++		}
++		uint64_t pa = region_pa + (ph[i].paddr - min_addr);
++		if (pa + ph[i].memsz > region_pa + region_size || ph[i].filesz > ph[i].memsz) {
++			printf("VEUX PAS: %s: segment %u outside the region\n", name, i);
++			return false;
++		}
++		if (ph[i].filesz) {
++			snprintf(path, sizeof(path), "image/%s.b%02u", name, i);
++			if (!fat_file(path, &cl, &size) || size < ph[i].filesz) {
++				printf("VEUX PAS: %s: segment %u: file too small (%u < %u)\n", name, i, size, ph[i].filesz);
++				return false;
++			}
++			for (uint32_t o = 0; o < ph[i].filesz;) {
++				uint32_t n = ph[i].filesz - o < sizeof(fw_chunk) ? ph[i].filesz - o : (uint32_t)sizeof(fw_chunk);
++				if (veux_fat_read(cl, size, o, fw_chunk, n) || !phys_write(pa + o, fw_chunk, n)) {
++					printf("VEUX PAS: %s: segment %u: read or write failed at %#x\n", name, i, o);
++					return false;
++				}
++				o += n;
++			}
++		}
++		if (ph[i].memsz > ph[i].filesz && !phys_write(pa + ph[i].filesz, NULL, ph[i].memsz - ph[i].filesz)) {
++			return false;
++		}
++		copied += ph[i].filesz;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX PAS: %s: %llu bytes copied, calling auth and reset\n", name, copied);
++	pas_pause();
++	a[0] = pas_id;
++	rc = scm_call_info(SCM_SVC_PIL, SCM_PIL_AUTH_AND_RESET, 1u, a, 1, r);
++	printf("VEUX PAS: %s: auth and reset: rc %lld result %#llx\n", name, (long long)rc, r[0]);
++	return rc == 0 && r[0] == 0;
++}
++
++void veux_modem_start(void);
++bool veux_rmtfs_prepare(void);
++
++static void
++modem_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	if (dsp_old_timing()) {
++		IOSleep(180000);	/* after the ADSP (120 s) */
++	} else {
++		IOSleep(20000);
++		for (unsigned t = 20; t < 180 && !veux_adsp_finished; t++) {
++			IOSleep(1000);
++		}
++		IOSleep(2000);
++	}
++	printf("VEUX PAS: modem start now (the ADSP %s)\n", veux_adsp_finished ? "done" : "not done after 180 s");
++	if (!veux_rmtfs_prepare()) {
++		/* (xnu 0043) without a shared buffer the modem can reach, it takes the whole SoC down: not started */
++		printf("VEUX PAS: modem NOT started: no rmtfs buffer below 4 GiB\n");
++		return;
++	}
++	printf("VEUX PAS: modem: loading from modem_a\n");
++	bool ok = veux_pas_load_fat("modem", 4, "modem_a", 0x8b800000ull, 0x10000000u);
++	printf("VEUX PAS: modem %s\n", ok ? "started by TrustZone" : "NOT started");
++	if (ok) {
++		veux_smp2p_modem();
++	}
++}
++
++void
++veux_modem_start(void)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("veuxmodem", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(modem_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
++
++/*
++ * Linux qcom_scm_assign_mem(): give the physical range [pa, pa+size), owned by HLOS (VMID 3), to the VMIDs in dst
++ * (each read-write, QCOM_SCM_PERM_RW 6). SCM MP_ASSIGN (svc 0x0c cmd 0x16), 7 arguments: the region list, the
++ * source and destination VM lists (read-only buffers) and their sizes; past the 4th, in a buffer x5 points to.
++ * Returns 0 when TrustZone took it.
++ */
++uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
++uint64_t
++veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n)
++{
++	static uint8_t *buf;
++	static uint64_t bpa;
++	if (n == 0 || n > 4) {
++		return ~0ull;
++	}
++	if (buf == NULL && (buf = veux_gpu_alloc(0x1000, &bpa)) == NULL) {
++		return ~0ull;
++	}
++	bzero(buf, 0x1000);
++	uint64_t *map = (uint64_t *)buf;			/* 0x000: { mem_addr, mem_size } */
++	map[0] = pa;
++	map[1] = size;
++	uint32_t *src = (uint32_t *)(buf + 0x40);		/* 0x040: source VMIDs */
++	src[0] = 3;
++	uint8_t *perm = buf + 0x80;				/* 0x080: { vmid, perm, ctx, ctx_size, unused } x n */
++	for (unsigned i = 0; i < n; i++) {
++		*(uint32_t *)(perm + 24 * i) = dst[i];
++		*(uint32_t *)(perm + 24 * i + 4) = 6;
++	}
++	uint64_t *ext = (uint64_t *)(buf + 0x200);		/* 0x200: arguments 3..6 */
++	ext[0] = 4;
++	ext[1] = bpa + 0x80;
++	ext[2] = 24ull * n;
++	ext[3] = 0;
++	flush_dcache((vm_offset_t)buf, 0x1000, 0);
++	uint64_t args[4] = { bpa, 16, bpa + 0x40, bpa + 0x200 }, res[3] = { 0, 0, 0 };
++	uint64_t rc = scm_call_info(0x0c, 0x16, 0x1117, args, 4, res);
++	printf("VEUX SCM: assign %#llx size %#llx to %u VM(s): rc %#llx result %#llx\n",
++	    (unsigned long long)pa, (unsigned long long)size, n, (unsigned long long)rc, (unsigned long long)res[0]);
++	return rc ? rc : res[0];
++}
+diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_ufs.c
+@@ -0,0 +1,922 @@
++/*
++ * VEUX internal UFS root device.
++ *
++ * The Qualcomm UFS host (UFSHCI 2.1) is left enabled with the link up by the
++ * bootloader, which loaded our boot image from it. This driver reuses that
++ * state: it points the transfer request list at its own memory (verifying the
++ * host took it before ringing any doorbell) and issues polled SCSI commands,
++ * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
++ * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
++ * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
++ * Root on it with rd=ufsroot0.
++ *
++ * All DMA goes through one physically contiguous allocation (descriptors and
++ * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
++ * cleaned/invalidated around each command.
++ *
++ * Writes are refused unless boot-arg ufsrw=1 is set. Every write is checked
++ * against the partition bounds again right before it is issued, so nothing
++ * outside the named partition can be written.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <machine/atomic.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++/* osfmk/arm/cpu_data.h, not exported to the BSD layer */
++extern int get_preemption_level(void);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int hz;
++static void veux_log_start(void);
++extern void veux_sample_start(void);
++extern void veux_keys_init(void);
++extern void veux_touch_init(void);
++extern void veux_usb_probe(void);
++
++extern void veux_bt_init(void);
++extern void veux_gpu_init(void);
++extern void veux_torch_init(void);
++extern void veux_thermal_init(void);
++#define REG_CAP         0x00
++#define REG_IS          0x20
++#define REG_IE          0x24
++#define REG_HCS         0x30
++#define REG_HCE         0x34
++#define REG_UTRLBA      0x50
++#define REG_UTRLBAU     0x54
++#define REG_UTRLDBR     0x58
++#define REG_UTRLCLR     0x5c
++#define REG_UTRLRSR     0x60
++
++#define HCS_DP          (1u << 0)
++#define HCS_UTRLRDY     (1u << 1)
++#define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
++
++#define UFS_BLOCK       4096u
++#define BOUNCE_SIZE     (1u << 20)
++#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
++#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
++#define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
++#define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
++
++struct utrd {
++	uint32_t dw0, dw1, dw2, dw3;
++	uint32_t ucdba, ucdbau;
++	uint32_t resp;          /* [31:16] response UPIU offset, [15:0] length, DWORDs */
++	uint32_t prdt;          /* [31:16] PRDT offset (DWORDs), [15:0] entries */
++};
++
++struct ucd {
++	uint8_t cmd[512];
++	uint8_t resp[512];
++	struct {
++		uint32_t addr_lo, addr_hi, rsvd, dbc;
++	} prdt[PRDT_MAX];
++};
++
++/* Layout of the contiguous DMA allocation. */
++#define DMA_UTRL        0x0000                  /* 1 KiB aligned */
++#define DMA_UCD         0x1000                  /* 128 byte aligned */
++#define DMA_BOUNCE      0x4000
++#define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
++	uint64_t dma_pa;
++	uint8_t lun;
++	uint8_t tag;
++	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
++	uint32_t secsize;                       /* logical sector size for the BSD layer */
++	bool writable;                          /* boot-arg ufsrw=1 */
++	bool cache;                             /* boot-arg ufscache=1 */
++	bool wait;                              /* boot-arg ufswait=1 */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++} su;
++
++static LCK_GRP_DECLARE(veux_ufs_grp, "veux_ufs");
++static LCK_MTX_DECLARE(veux_ufs_lock, &veux_ufs_grp);
++
++static inline uint32_t
++ufs_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(su.regs + off);
++}
++
++static inline void
++ufs_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(su.regs + off) = v;
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
++}
++
++static void
++dma_clean(uint32_t off, uint32_t len)
++{
++	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
++}
++
++/*
++ * One SCSI command in slot 0, data (if any) to/from the bounce buffer
++ * (to the device when write is set). Returns 0 or an errno.
++ */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++
++	assert(len <= BOUNCE_SIZE);
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
++	ucd->cmd[2] = su.lun;
++	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++
++	/* DD: 1 = memory to device, 2 = device to memory. */
++	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
++	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	if (len) {
++		uint32_t n = 0;
++		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
++			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
++			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
++			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			ucd->prdt[n].dbc = chunk - 1;
++		}
++		utrd->prdt = (1024u / 4) << 16 | n;
++	}
++
++	if (su.cache) {
++		dma_clean(DMA_UTRL, sizeof(*utrd));
++		dma_clean(DMA_UCD, 16 + cdb_len);
++		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
++		if (len) {
++			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
++			    (utrd->prdt & 0xffff) * sizeof(ucd->prdt[0]));
++		}
++	} else {
++		dma_sync(DMA_UTRL, sizeof(*utrd));
++		dma_sync(DMA_UCD, sizeof(*ucd));
++	}
++	if (len) {
++		if (su.cache && write) {
++			dma_clean(DMA_BOUNCE, len);
++		} else {
++			dma_sync(DMA_BOUNCE, len);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++
++	ufs_wr(REG_UTRLDBR, 1);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
++	    !ml_at_interrupt_context() && get_preemption_level() == 0;
++	uint64_t spin_until = 0, sleep_interval = 0;
++	if (sleepable) {
++		nanoseconds_to_absolutetime(CMD_SPIN_NS, &spin_until);
++		spin_until += mach_absolute_time();
++		nanoseconds_to_absolutetime(CMD_SLEEP_NS, &sleep_interval);
++	}
++	while (ufs_rd(REG_UTRLDBR) & 1) {
++		uint64_t now = mach_absolute_time();
++		if (now > deadline) {
++			ufs_wr(REG_UTRLCLR, ~1u);
++			printf("VEUX UFS: command 0x%02x timed out\n", cdb[0]);
++			return ETIMEDOUT;
++		}
++		if (sleepable && now >= spin_until) {
++			uint64_t wake = now + MIN(sleep_interval, deadline - now);
++			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
++			if (assert_wait_deadline_with_leeway((event_t)&su.wait, THREAD_UNINT,
++			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			delay(1);
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
++
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	if (su.cache) {
++		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
++	} else {
++		dma_sync(DMA_UCD, sizeof(*ucd));
++	}
++	if (len && !(su.cache && write)) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++
++	uint32_t ocs = utrd->dw2 & 0xff;
++	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++		printf("VEUX UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++/* READ(10) of count device blocks at lba into the bounce buffer. */
++static int
++ufs_read_blocks(uint64_t lba, uint32_t count)
++{
++	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	uint8_t cdb[10] = {
++		0x28, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
++}
++
++/*
++ * WRITE(10) of count device blocks from the bounce buffer to lba. The range
++ * must lie inside the partition: this is the only place data goes out.
++ */
++static int
++ufs_write_blocks(uint64_t lba, uint32_t count)
++{
++	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
++	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
++		printf("VEUX UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
++		return EPERM;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
++}
++
++static int
++ufs_sync_cache(void)
++{
++	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
++	return ufs_scsi(cdb, sizeof(cdb), 0, false);
++}
++
++static int ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out, bool quiet);
++
++static int
++ufs_find_partition(const char *want)
++{
++	uint64_t first, n;
++	int error = ufs_gpt_lookup(want, &first, &n, false);
++	if (!error) {
++		su.first_block = first;
++		su.nblocks = n;
++	}
++	return error;
++}
++
++/* Find the GPT partition named want on the current LUN; su is not changed. */
++static int
++ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out, bool quiet)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		if (!quiet)
++		printf("VEUX UFS: LUN %u has no GPT\n", su.lun);
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++		printf("VEUX UFS: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		*first_out = first;
++		*n_out = last - first + 1;
++		return 0;
++	}
++	if (!quiet)
++	printf("VEUX UFS: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++/*
++ * Read-only access to another partition, for firmware (the modem's FAT partition modem_a): the
++ * LUNs are searched in turn for a GPT entry of that name and len bytes at byte offset off are read
++ * into dst, a kernel buffer. The root partition's LUN is put back before the lock is released.
++ * Never writes.
++ */
++int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
++
++int
++veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len)
++{
++	static char cached[36];
++	static uint8_t cached_lun;
++	static uint64_t cached_first, cached_n;
++	if (!su.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&veux_ufs_lock);
++	uint8_t root_lun = su.lun;
++	int error = 0;
++	if (strncmp(cached, part, sizeof(cached)) != 0) {
++		error = ENOENT;
++		for (uint8_t lun = 0; lun < 8 && error; lun++) {
++			su.lun = lun;
++			error = ufs_gpt_lookup(part, &cached_first, &cached_n, true);
++			if (!error) {
++				cached_lun = lun;
++				strlcpy(cached, part, sizeof(cached));
++				printf("VEUX UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB (read-only)\n", part, lun,
++				    cached_first, cached_n * UFS_BLOCK >> 20);
++			}
++		}
++	}
++	su.lun = cached_lun;
++	for (uint32_t done = 0; !error && done < len;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(len - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		if (lba + blocks > cached_n) {
++			error = EINVAL;
++			break;
++		}
++		error = ufs_read_blocks(cached_first + lba, blocks);
++		if (!error) {
++			memcpy((char *)dst + done, (const char *)(su.dma + DMA_BOUNCE) + skip, want);
++			done += want;
++		}
++	}
++	su.lun = root_lun;
++	lck_mtx_unlock(&veux_ufs_lock);
++	return error;
++}
++
++static int
++ufs_take_over_host(void)
++{
++	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++		printf("VEUX UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		return ENXIO;
++	}
++	if (ufs_rd(REG_UTRLDBR)) {
++		printf("VEUX UFS: requests outstanding from the bootloader\n");
++		return EBUSY;
++	}
++	/* With RAM above 4 GiB (mkadt.py --highmem) the DMA memory can be there too. */
++	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
++		printf("VEUX UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
++		    su.dma_pa);
++		return ENXIO;
++	}
++	ufs_wr(REG_IE, 0);                      /* polled operation */
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UTRLRSR, 0);
++	uint64_t list = su.dma_pa + DMA_UTRL;
++	ufs_wr(REG_UTRLBA, (uint32_t)list);
++	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTRLRSR, 1);
++	/* Never ring a doorbell unless the host uses our list. */
++	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
++	    !(ufs_rd(REG_UTRLRSR) & 1)) {
++		printf("VEUX UFS: host did not take our request list\n");
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++veux_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!su.ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !su.writable) ? EROFS : 0;
++}
++
++static int
++veux_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++veux_ufs_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++
++	bool rd = buf_flags(bp) & B_READ;
++
++	buf_setresid(bp, count);
++	if (!rd && !su.writable) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++	lck_mtx_lock(&veux_ufs_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		if (rd) {
++			error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (!error) {
++				memcpy(vaddr + done, (const char *)bounce + skip, want);
++			}
++		} else {
++			/* Partial device blocks at either end: read, merge, write back. */
++			if (skip || (want % UFS_BLOCK)) {
++				error = ufs_read_blocks(su.first_block + lba, blocks);
++			}
++			if (!error) {
++				memcpy((char *)bounce + skip, vaddr + done, want);
++				error = ufs_write_blocks(su.first_block + lba, blocks);
++			}
++		}
++		if (error) {
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&veux_ufs_lock);
++	buf_unmap(bp);
++
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++veux_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = su.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > UFS_BLOCK || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		su.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = UFS_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = su.writable;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE: {
++		if (!su.writable) {
++			return 0;
++		}
++		lck_mtx_lock(&veux_ufs_lock);
++		int error = ufs_sync_cache();
++		lck_mtx_unlock(&veux_ufs_lock);
++		return error;
++	}
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = BOUNCE_SIZE / su.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++veux_ufs_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return veux_ufs_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++veux_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return veux_ufs_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++veux_ufs_psize(__unused dev_t dev)
++{
++	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++}
++
++static int
++veux_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(veux_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++}
++
++static int
++veux_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!su.writable) {
++		return EROFS;
++	}
++	return physio(veux_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++}
++
++static const struct bdevsw veux_ufs_bdevsw = {
++	.d_open     = veux_ufs_open,
++	.d_close    = veux_ufs_close,
++	.d_strategy = veux_ufs_strategy,
++	.d_ioctl    = veux_ufs_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = veux_ufs_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw veux_ufs_cdevsw = {
++	.d_open       = veux_ufs_open,
++	.d_close      = veux_ufs_close,
++	.d_read       = veux_ufs_read,
++	.d_write      = veux_ufs_write,
++	.d_ioctl      = veux_ufs_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++veux_ufs_init(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++	char want[64] = "userdata";
++	int error;
++
++	if (SecureDTLookupEntry(NULL, "/veux-ufs", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		printf("VEUX UFS: no /veux-ufs node in the device tree\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	uint32_t rw = 1;	/* iOS needs writes; ufsrw=0 for a read-only disk */
++	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++	uint32_t cache = 0, wait = 0;
++	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
++	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
++	su.cache = (cache == 1);
++	su.wait = (wait == 1);
++
++	su.regs = ml_io_map(reg[0], reg[1]);
++	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("VEUX UFS: no contiguous DMA memory\n");
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
++	if (!pn) {
++		return ENOMEM;
++	}
++	su.dma_pa = ptoa_64(pn);
++	su.lun = 0;
++	su.secsize = DEV_BSIZE;
++
++	lck_mtx_lock(&veux_ufs_lock);
++	error = ufs_take_over_host();
++	if (!error) {
++		static const uint8_t tur[6] = { 0x00 };
++		/* The first command after the bootloader may report a unit attention. */
++		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++		}
++	}
++	if (!error) {
++		error = ufs_find_partition(want);
++	}
++	lck_mtx_unlock(&veux_ufs_lock);
++	if (error) {
++		return error;
++	}
++
++	su.bmajor = bdevsw_add(-1, &veux_ufs_bdevsw);
++	if (su.bmajor < 0) {
++		return ENXIO;
++	}
++	su.cmajor = cdevsw_add_with_bdev(-1, &veux_ufs_cdevsw, su.bmajor);
++	if (su.cmajor < 0) {
++		return ENXIO;
++	}
++	su.bdev = makedev(su.bmajor, 0);
++	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
++	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
++	/* Only now, with the partition bounds known, can writes be allowed. */
++	su.writable = (rw != 0);
++	su.ready = true;
++	printf("VEUX UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
++	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
++	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	veux_log_start();
++	veux_sample_start();
++	/* Input drivers (HID services in iokit/Kernel/arm/hid/VeuxHID.cpp). */
++	veux_keys_init();
++	veux_touch_init();
++	veux_usb_probe();
++	veux_bt_init();
++	veux_gpu_init();
++	veux_torch_init();
++	veux_thermal_init();
++	{
++		/* (step 34) AppleIPAppender stand-in for CommCenter (iokit/Kernel/arm/VeuxIPAppender.cpp) */
++		extern void VeuxIPAppenderStart(void);
++		VeuxIPAppenderStart();
++		{
++			/* (step 41) veuxwlan=2: the network stack, en0 and Apple80211 for wifid (bsd/dev/topaz_sta.c); en0 comes
++			 * up once the radio is ready, minutes later */
++			int wl = 0;
++			(void)PE_parse_boot_argn("veuxwlan", &wl, sizeof(wl));
++			if (wl >= 2) {
++				extern void topaz_sta_init(void);
++				topaz_sta_init();
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * Persistent console log ("veuxlog"). Filming the phone screen is the only
++ * other way to see the console, so every character that reaches the
++ * console (kernel printf and /dev/console writes of daemons, both through
++ * _cnputs) is also kept in a 4 MiB ring, and once the partition is known
++ * and writable a thread copies new ring blocks to the LAST 4 MiB + 4 KiB of
++ * the partition every ufslogsecs seconds (default 10), far behind the HFS
++ * image at its start. Device block 0 of that area is a header:
++ *   "VEUXLOG" | u32 version 1 | u32 ring size | u64 total bytes written
++ *   | u64 flush sequence
++ * ring offset of byte n = n % ring size. Read it from a recovery with
++ * tools/veux-log-pull.sh. Disabled with boot-arg veuxlog=0.
++ */
++#define VEUX_LOG_SIZE          (4u << 20)
++#define VEUX_LOG_BLOCKS        (1 + VEUX_LOG_SIZE / UFS_BLOCK)
++#define VEUX_LOG_SECS          10u
++
++static char veux_log_ring[VEUX_LOG_SIZE];
++static uint64_t _Atomic veux_log_total;
++static int veux_log_chan;
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
++static uint32_t veux_log_secs = VEUX_LOG_SECS;
++
++/* Called for all console output, any context: never blocks. */
++void veux_log_append(const char *c, int size);
++
++void
++veux_log_append(const char *c, int size)
++{
++	if (size <= 0) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&veux_log_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		veux_log_ring[(at + (uint64_t)i) % VEUX_LOG_SIZE] = c[i];
++	}
++}
++
++/*
++ * Copy console bytes [*pos, total) (at most max) for live log streaming
++ * (veux_usb.c). A reader that fell more than the ring behind skips ahead.
++ * Returns the byte count; *pos advances.
++ */
++uint32_t veux_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++uint32_t
++veux_log_copy(uint64_t *pos, char *out, uint32_t max)
++{
++	uint64_t total = os_atomic_load(&veux_log_total, relaxed);
++	if (total - *pos > VEUX_LOG_SIZE) {
++		*pos = total - VEUX_LOG_SIZE;
++	}
++	uint32_t n = (uint32_t)MIN((uint64_t)max, total - *pos);
++	for (uint32_t i = 0; i < n; i++) {
++		out[i] = veux_log_ring[(*pos + i) % VEUX_LOG_SIZE];
++	}
++	*pos += n;
++	return n;
++}
++
++uint64_t veux_log_position(void);
++
++uint64_t
++veux_log_position(void)
++{
++	return os_atomic_load(&veux_log_total, relaxed);
++}
++
++struct veux_log_header {
++	char magic[8];
++	uint32_t version, size;
++	uint64_t total, seq;
++};
++
++static void
++veux_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t base = su.first_block + su.nblocks - VEUX_LOG_BLOCKS;
++	uint64_t flushed = 0, seq = 0;
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++
++	printf("VEUX LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
++	    VEUX_LOG_BLOCKS * UFS_BLOCK >> 10, base);
++	for (;;) {
++		(void)tsleep(&veux_log_chan, PZERO, "veuxlog", hz * (int)veux_log_secs);
++		uint64_t total = os_atomic_load(&veux_log_total, relaxed);
++		if (total == flushed) {
++			continue;
++		}
++		uint64_t pos = total - flushed >= VEUX_LOG_SIZE ? total - VEUX_LOG_SIZE : flushed;
++		int error = 0;
++
++		lck_mtx_lock(&veux_ufs_lock);
++		while (pos < total && !error) {
++			uint32_t off = (uint32_t)(pos % VEUX_LOG_SIZE);
++			uint32_t blk = off / UFS_BLOCK;
++			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(VEUX_LOG_SIZE / UFS_BLOCK - blk)),
++			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++			memcpy(bounce, veux_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
++			error = ufs_write_blocks(base + 1 + blk, n);
++			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++		}
++		if (!error) {
++			struct veux_log_header h = {
++				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++				.version = 1, .size = VEUX_LOG_SIZE, .total = total, .seq = ++seq,
++			};
++			bzero(bounce, UFS_BLOCK);
++			memcpy(bounce, &h, sizeof(h));
++			error = ufs_write_blocks(base, 1);
++		}
++		if (!error) {
++			error = ufs_sync_cache();
++		}
++		lck_mtx_unlock(&veux_ufs_lock);
++		if (error) {
++			printf("VEUX LOG: write failed (%d), stopping\n", error);
++			return;
++		}
++		flushed = total;
++	}
++}
++
++static void
++veux_log_start(void)
++{
++	uint32_t on = 1;
++	thread_t thread;
++
++	PE_parse_boot_argn("veuxlog", &on, sizeof(on));
++	if (!on || !su.writable || su.nblocks < 2 * VEUX_LOG_BLOCKS) {
++		return;
++	}
++	if (veux_verbose()) {
++		veux_log_secs = 1;	/* veuxdebug=1: the last line before a freeze is on the disk */
++	}
++	PE_parse_boot_argn("ufslogsecs", &veux_log_secs, sizeof(veux_log_secs));
++	if (veux_log_secs == 0 || veux_log_secs > 60) {
++		veux_log_secs = VEUX_LOG_SECS;
++	}
++	if (kernel_thread_start(veux_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++/* Root device for rd=ufsroot0 (IOFindBSDRoot). */
++int veux_ufs_rootdev(dev_t *dev);
++
++int
++veux_ufs_rootdev(dev_t *dev)
++{
++	if (!su.ready) {
++		int error = veux_ufs_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = su.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++//
++//	VEUX: root on a GPT partition of the internal UFS (bsd/dev/veux_ufs.c)
++//
++	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++		extern int veux_ufs_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int ufs_error = veux_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: VEUX UFS root %s unavailable: %d", rdBootVar, ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //

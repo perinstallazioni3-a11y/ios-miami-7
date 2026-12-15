@@ -1,0 +1,540 @@
+diff --git a/bsd/dev/veux_haptic.c b/bsd/dev/veux_haptic.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_haptic.c
+@@ -0,0 +1,440 @@
++/*
++ * veux vibration motor: an Awinic AW8624 LRA driver (vendor DT i2c@4a80000 = qupv3_se0, pins
++ * gpio0 SDA / gpio1 SCL; aw8624_haptic@5a, reset gpio2 active low, interrupt gpio3). Boot-arg
++ * veuxvib=1: 12 s after boot, a hardware reset, the chip id (0x24), then one 300 ms buzz in the
++ * chip's "continuous" mode, which drives the motor at its resonance with no waveform library
++ * (the RAM mode needs Awinic's vendor binary, never committed). Parameters from the vendor DT:
++ * vib_f0_pre 0x802 (205.0 Hz), vib_f0_coeff 0x104, vib_cont_td 0xf06c, vib_tset 0x11,
++ * vib_cont_zc_thr 0x8f8, vib_cont_num_brk 3, vib_cont_drv_lev 0x6a, vib_cont_drv_lvl_ov 0x9b.
++ * Register numbers and bits are the chip's documented interface (as the AW8624 Linux driver uses
++ * them); this file is written from them, not from that driver's code.
++ *
++ * The I2C is bit-banged on the two GPIOs (open drain: the line is released or pulled low), as the
++ * touch driver's fallback does, so the serial engine's firmware does not matter. Logged "VEUX VIB:".
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned int milliseconds);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void delay(int usec);
++void veux_haptic_start(void);
++bool veux_haptic_buzz(unsigned ms);
++void veux_i2c_bus_lock(void);
++void veux_i2c_bus_unlock(void);
++
++#define TLMM_PA		0x00500000u	/* TLMM pins: resource 0x400000 + Blair REG_BASE 0x100000 */
++#define GPIO_CFG(n)	((uint32_t)(n) * 0x1000u)
++#define GPIO_IO(n)	(GPIO_CFG(n) + 4u)
++#define SDA		0
++#define SCL		1
++#define RST		2
++#define ADDR		0x5a
++#define BB_US		3
++
++static vm_offset_t tlmm;
++static bool ready;
++
++static uint32_t
++rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(tlmm + off);
++}
++
++static void
++wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(tlmm + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Open drain: output enable (bit 9) with the latch at 0 pulls low; output off releases. */
++static void
++line(unsigned pin, bool hi)
++{
++	wr(GPIO_CFG(pin), hi ? 0u : 0x200u);
++}
++
++static bool
++get(unsigned pin)
++{
++	return (rd(GPIO_IO(pin)) & 1u) != 0;
++}
++
++static bool
++scl_rise(void)
++{
++	line(SCL, true);
++	for (unsigned i = 0; i < 1000; i++) {
++		if (get(SCL)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++bb_start(void)
++{
++	line(SDA, true);
++	delay(BB_US);
++	scl_rise();
++	delay(BB_US);
++	line(SDA, false);
++	delay(BB_US);
++	line(SCL, false);
++	delay(BB_US);
++}
++
++static void
++bb_stop(void)
++{
++	line(SDA, false);
++	delay(BB_US);
++	scl_rise();
++	delay(BB_US);
++	line(SDA, true);
++	delay(BB_US);
++}
++
++static bool
++bb_w(uint8_t b)
++{
++	for (int i = 7; i >= 0; i--) {
++		line(SDA, (b >> i) & 1);
++		delay(BB_US);
++		scl_rise();
++		delay(BB_US);
++		line(SCL, false);
++		delay(BB_US);
++	}
++	line(SDA, true);
++	delay(BB_US);
++	scl_rise();
++	delay(BB_US);
++	bool ack = !get(SDA);
++	line(SCL, false);
++	delay(BB_US);
++	return ack;
++}
++
++static uint8_t
++bb_r(void)
++{
++	uint8_t v = 0;
++	line(SDA, true);
++	for (int i = 0; i < 8; i++) {
++		delay(BB_US);
++		scl_rise();
++		delay(BB_US);
++		v = (uint8_t)((v << 1) | (get(SDA) ? 1 : 0));
++		line(SCL, false);
++	}
++	delay(BB_US);
++	scl_rise();	/* NACK: SDA stays released */
++	delay(BB_US);
++	line(SCL, false);
++	delay(BB_US);
++	return v;
++}
++
++/* The bus is the battery gauge's too (GPIO 0/1): each transfer under its lock. Pins back to GPIO, no
++ * pull, before ours (the gauge leaves them with its pull-up; either works with the board's). */
++static bool
++reg_w(uint8_t reg, uint8_t val)
++{
++	veux_i2c_bus_lock();
++	wr(GPIO_CFG(SDA), 0);
++	wr(GPIO_CFG(SCL), 0);
++	bb_start();
++	bool ok = bb_w(ADDR << 1) && bb_w(reg) && bb_w(val);
++	bb_stop();
++	veux_i2c_bus_unlock();
++	return ok;
++}
++
++static bool
++reg_r(uint8_t reg, uint8_t *val)
++{
++	veux_i2c_bus_lock();
++	wr(GPIO_CFG(SDA), 0);
++	wr(GPIO_CFG(SCL), 0);
++	bb_start();
++	bool ok = bb_w(ADDR << 1) && bb_w(reg);
++	if (ok) {
++		bb_start();	/* repeated START */
++		ok = bb_w((ADDR << 1) | 1);
++		if (ok) {
++			*val = bb_r();
++		}
++	}
++	bb_stop();
++	veux_i2c_bus_unlock();
++	return ok;
++}
++
++static void
++bus_init(void)
++{
++	/* GPIO function, no pull, 2 mA, latches 0, both lines released (board pull-ups). */
++	wr(GPIO_IO(SDA), 0);
++	wr(GPIO_IO(SCL), 0);
++	wr(GPIO_CFG(SDA), 0);
++	wr(GPIO_CFG(SCL), 0);
++	delay(50);
++	/* A device left mid-byte can hold SDA low: clock it out, then STOP. */
++	for (int i = 0; i < 9 && !get(SDA); i++) {
++		line(SCL, false);
++		delay(BB_US);
++		scl_rise();
++		delay(BB_US);
++	}
++	bb_stop();
++}
++
++/* Reset line: GPIO function, output, 2 mA; low 5 ms, then high. */
++static void
++hw_reset(void)
++{
++	wr(GPIO_IO(RST), 0);
++	wr(GPIO_CFG(RST), 0x200u);
++	IOSleep(5);
++	wr(GPIO_IO(RST), 2u);
++	IOSleep(5);
++}
++
++/* The continuous-mode setup (k37 on the phone: every write acked, buzz felt), without GO. */
++static bool
++hap_configure(void)
++{
++	uint32_t f0 = 1000000000u / (0x802u * 0x104u);
++	bool ok = true;
++	ok &= reg_w(0x04, 0x08);		/* SYSCTRL: play mode continuous (2 << 2), active (bit 0 = 0) */
++	ok &= reg_w(0x02, 0xff);		/* SYSINT: clear */
++	ok &= reg_w(0x49, (uint8_t)(f0 >> 8));	/* F_PRE */
++	ok &= reg_w(0x4a, (uint8_t)f0);
++	ok &= reg_w(0x2b, 0xe0);		/* DATCTRL: low-pass 1000 Hz (3 << 6), on (1 << 5) */
++	ok &= reg_w(0x48, 0x89);		/* CONT_CTRL: zero-cross detect, closed loop, auto brake, by GO */
++	ok &= reg_w(0x4b, 0xf0);		/* TD 0xf06c */
++	ok &= reg_w(0x4c, 0x6c);
++	ok &= reg_w(0x4d, 0x11);		/* TSET */
++	ok &= reg_w(0x72, 0x08);		/* ZC threshold 0x8f8 */
++	ok &= reg_w(0x73, 0xf8);
++	uint8_t bemf = 0;
++	if (reg_r(0x78, &bemf)) {
++		ok &= reg_w(0x78, (uint8_t)((bemf & 0xf0) | 3));	/* brake periods */
++	}
++	ok &= reg_w(0x7a, 0x23);		/* TIME_NZC */
++	ok &= reg_w(0x7b, 0x6a);		/* DRV_LVL */
++	ok &= reg_w(0x7c, 0x9b);		/* DRV_LVL_OV */
++	return ok;
++}
++
++static bool
++hap_go(void)
++{
++	return hap_configure() && reg_w(0x05, 0x01);	/* GO */
++}
++
++static bool
++hap_stop(uint8_t *state)
++{
++	bool ok = reg_w(0x05, 0x00);		/* GO off */
++	uint8_t st = 0xff;
++	for (int i = 0; i < 50; i++) {
++		if (reg_r(0x47, &st) && (st & 0x0f) == 0) {	/* GLB_STATE: standby */
++			break;
++		}
++		IOSleep(2);
++	}
++	ok &= reg_w(0x04, 0x01);		/* SYSCTRL: standby */
++	if (state) {
++		*state = st;
++	}
++	return ok;
++}
++
++bool
++veux_haptic_buzz(unsigned ms)
++{
++	if (!ready) {
++		return false;
++	}
++	uint8_t st = 0xff;
++	bool ok = hap_go();
++	IOSleep(ms);
++	ok &= hap_stop(&st);
++	printf("VEUX VIB: buzz %u ms: %s, state after %#x\n", ms, ok ? "all writes acked" : "a write was NOT acked", st);
++	return ok;
++}
++
++/*
++ * /dev/veux-haptic: what iOS plays on its haptic actuator (the iPhone X's Taptic Engine is an audio
++ * device, "Actuator", to which iOS 16 sends its vibrations and feedbacks as waveforms; our HAL
++ * plug-in presents it), written here as 16-bit samples of one channel at HAP_RATE. The motor
++ * cannot play a waveform through a bit-banged bus, so it follows the waveform's envelope: on while
++ * a stretch of samples is louder than HAP_THRESHOLD, plus HAP_TAIL_MS, off after. A write never
++ * waits: it only moves the time until which the motor should run, and wakes the player thread,
++ * which alone talks to the chip. At most HAP_MAX_MS of buzzing in one go, then HAP_MAX_MS of rest.
++ */
++#define HAP_RATE	48000u
++#define HAP_THRESHOLD	1000
++#define HAP_TAIL_MS	15u
++#define HAP_MAX_MS	1500u
++
++static volatile uint64_t hap_until;	/* mach absolute time until which the motor should run */
++static uint64_t hap_written, hap_loud;
++static int hap_event;		/* what the player thread waits on */
++
++static int
++hap_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return ready ? 0 : ENXIO;
++}
++
++static int
++hap_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hap_write(__unused dev_t dev, struct uio *uio, __unused int flag)
++{
++	int16_t buf[256];
++	while (uio_resid(uio) > 0) {
++		size_t n = MIN((size_t)uio_resid(uio), sizeof(buf));
++		int err = uiomove((caddr_t)buf, (int)n, uio);
++		if (err) {
++			return err;
++		}
++		unsigned frames = (unsigned)(n / 2), peak = 0;
++		for (unsigned i = 0; i < frames; i++) {
++			int v = buf[i] < 0 ? -(int)buf[i] : buf[i];
++			peak = (unsigned)v > peak ? (unsigned)v : peak;
++		}
++		hap_written += frames;
++		if (peak > HAP_THRESHOLD) {
++			hap_loud += frames;
++			uint64_t ticks;
++			nanoseconds_to_absolutetime(((uint64_t)frames * 1000000000ull) / HAP_RATE + HAP_TAIL_MS * 1000000ull, &ticks);
++			uint64_t until = mach_absolute_time() + ticks;
++			if (until > hap_until) {
++				hap_until = until;
++			}
++			thread_wakeup((event_t)&hap_event);
++		}
++	}
++	return 0;
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open       = hap_open,
++	.d_close      = hap_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = hap_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++/* The player: motor on while hap_until is ahead, off when it has passed. */
++static void
++hap_player(void)
++{
++	bool on = false;
++	uint64_t on_since = 0, max_ticks, rest_until = 0;
++	unsigned plays = 0;
++	nanoseconds_to_absolutetime(HAP_MAX_MS * 1000000ull, &max_ticks);
++	for (;;) {
++		uint64_t now = mach_absolute_time();
++		bool want = now < hap_until && now >= rest_until;
++		if (want && !on) {
++			on = hap_go();
++			on_since = now;
++			if (++plays <= 5 || plays % 100 == 0) {
++				printf("VEUX VIB: play %u for iOS (%s; %llu of %llu frames loud so far)\n", plays,
++				    on ? "on" : "a write was NOT acked", hap_loud, hap_written);
++			}
++		} else if (on && (!want || now - on_since > max_ticks)) {
++			if (want) {
++				rest_until = now + max_ticks;	/* longer than HAP_MAX_MS: rest as long */
++				printf("VEUX VIB: play %u cut at %u ms\n", plays, HAP_MAX_MS);
++			}
++			(void)hap_stop(NULL);
++			on = false;
++		}
++		if (on || (now < hap_until)) {
++			IOSleep(3);
++		} else {
++			assert_wait_timeout((event_t)&hap_event, THREAD_UNINT, 1000, 1000 * NSEC_PER_USEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++static void
++vib_thread(void *arg __unused, wait_result_t wr_ __unused)
++{
++	IOSleep(12000);	/* before the GPU's CP thread (20 s), which may freeze the SoC in a test */
++	tlmm = ml_io_map(TLMM_PA, 0x5b000u);
++	if (!tlmm) {
++		return;
++	}
++	bus_init();
++	hw_reset();
++	uint8_t id = 0;
++	bool ok = reg_r(0x00, &id);
++	printf("VEUX VIB: AW8624 at 0x%x: %s, id %#x (expected 0x24); SDA %u SCL %u\n", ADDR, ok ? "answered" : "NO answer",
++	    id, get(SDA), get(SCL));
++	if (!ok || id != 0x24) {
++		return;
++	}
++	reg_w(0x00, 0xaa);	/* soft reset */
++	IOSleep(2);
++	ready = true;
++	veux_haptic_buzz(300);
++	int major = cdevsw_add(-1, &hap_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "veux-haptic") == NULL) {
++		printf("VEUX VIB: /dev/veux-haptic not made (major %d)\n", major);
++		return;
++	}
++	printf("VEUX VIB: /dev/veux-haptic ready (16-bit samples, one channel, %u Hz)\n", HAP_RATE);
++	hap_player();
++}
++
++void
++veux_haptic_start(void)
++{
++	int on = 1;	/* veuxvib=0: no vibration */
++	(void)PE_parse_boot_argn("veuxvib", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(vib_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_speaker.c
+@@ -0,0 +1,90 @@
++/*
++ * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
++ *
++ * The phone's Android device tree (qupv3_se10, i2c@4c90000; its pinctrl-0 qupv3_se10_i2c_active:
++ * gpio4 SDA, gpio5 SCL, pull-up) lists two speaker amplifier pairs, of which a unit has one: Awinic AW88261 "smart PA" at 0x34 and 0x35
++ * (sound-channel 0 and 1), or FourSemi FS19xx at 0x36 and 0x37 (reset gpio12 and gpio11). Android's
++ * mixer paths for this board (sku "holi") feed them from the audio DSP's secondary MI2S port.
++ * This step: 15 s after boot, through veux_gauge.c's software I2C (this is the charger's bus), a scan
++ * of every address (an address byte and a STOP: nothing is written), then, where an amplifier
++ * answers, its 16-bit register 0x00 (AW88261: chip id 0x2113) and 0x03 (FS19xx: device id). The
++ * reset pins are not touched. Logged "VEUX SPK:".
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++
++extern void IOSleep(unsigned int milliseconds);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++void veux_speaker_start(void);
++
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
++
++/*
++ * The bus is the charger's (bq25890 at 0x6a, read by veux_gauge.c, GPIO 4/5): k42/k43 probed GPIO
++ * 25/26 by mistake (another node's pins) and found nothing. Everything here goes through the gauge
++ * driver's software I2C and its lock, so this never meets the charger's reads.
++ */
++#define SDA		4
++#define SCL		5
++
++static void
++spk_thread(void *arg, wait_result_t wr_)
++{
++	(void)arg; (void)wr_;
++	IOSleep(15000);
++	uint8_t found[112];
++	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
++	char list[200];
++	unsigned len = 0;
++	list[0] = 0;
++	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
++		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
++	}
++	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
++	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
++	for (unsigned i = 0; i < sizeof(addrs); i++) {
++		bool there = false;
++		for (int k = 0; k < n; k++) {
++			there |= found[k] == addrs[i];
++		}
++		if (!there) {
++			continue;
++		}
++		uint16_t id0 = 0, id3 = 0;
++		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
++		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
++		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
++		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++veux_speaker_start(void)
++{
++	int on = 0;
++	thread_t t;
++	(void)PE_parse_boot_argn("veuxspk", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	if (kernel_thread_start(spk_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */

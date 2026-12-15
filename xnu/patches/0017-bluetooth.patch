@@ -1,0 +1,2918 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_bt.c
+@@ -0,0 +1,1258 @@
++/*
++ * VEUX WCN3990 Bluetooth bring-up, step 1 - UART, power pulses, EDL version.
++ *
++ * Bluetooth rides GENI HS UART SE1 (qupv3_se1 at 0x04a84000, holi-qupv3.dtsi).
++ * The WCN3990 is enabled by BT_SW_CTRL (gpio69, active high) and its UART
++ * autobaud engine is tripped by the power-on/off pulses (0xFC / 0xC0) that an
++ * external circuit decodes on TX at the programmed baud rate.  After the
++ * pulses the controller speaks H4 at 115200 baud: CTS=gpio61, RX=gpio64,
++ * TX=gpio63, RTS=gpio62, all on function qup01.
++ *
++ * Clocks: vote wrap0 m/s ahb + wrap0_s1 SE (bits 6/7/11 of 0x7900c), program
++ * the wrap0_s1 RCG (cmd_rcgr 0x1f278) to 7372800 Hz from P_GPLL0_OUT_EVEN
++ * (300 MHz * 384 / 15625), then divide the SE clock by 4 (1843200 Hz =
++ * 115200 * 16).
++ *
++ * This step only proves the UART path: it sends the QCA power pulses, reads
++ * the EDL version, and logs every byte that arrives afterwards.  No firmware
++ * or NVM upload, no PMIC/RPMh writes, no GIC interrupts - fully polled, like
++ * the veux touch driver.
++ *
++ * Boot-args:  veuxbt=0        skip entirely
++ *             veuxbtdelay=N   wait N seconds before starting (default 0)
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/random.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t thread_terminate(thread_t);
++void veux_bt_init(void);
++extern void IOSleep(unsigned int milliseconds);
++extern bool veux_rpm_bt_ready(void);
++
++#define BT_SE_PA        0x04a84000u	/* qupv3_se1 HS UART */
++#define BT_SE_SIZE      0x00004000u
++#define BT_GCC_PA       0x01400000u	/* gcc */
++#define BT_GCC_SIZE     0x001f0000u
++#define BT_GPIO_PA      0x00500000u	/* TLMM pins: resource 0x400000 + Blair REG_BASE 0x100000 (as touch, gauge) */
++#define BT_GPIO_SIZE    0x0005b000u
++
++#define BT_GPIO_SW_CTRL 69u	/* qcom,bt-sw-ctrl-gpio, active high */
++#define BT_GPIO_CTS     61u
++#define BT_GPIO_RTS     62u
++#define BT_GPIO_TX      63u
++#define BT_GPIO_RX      64u
++
++/* GCC: wrap0 m/s ahb + wrap0_s1 SE branch enables, bits 6/7/11 of 0x7900c. */
++#define BT_GCC_VOTE         0x0007900cu
++#define BT_VOTE_M_AHB       BIT(6)
++#define BT_VOTE_S_AHB       BIT(7)
++#define BT_VOTE_SE_CLK      BIT(11)
++#define BT_VOTE_CORE_2X     BIT(9)	/* gcc_qupv3_wrap0_core_2x_clk (Linux gcc-sm6375.c), halt 0x1f014 */
++#define BT_VOTE_CORE        BIT(8)	/* gcc_qupv3_wrap0_core_clk, halt 0x1f00c */
++#define BT_RCM_M_AHB        0x0001f004u	/* halt bit31 = off */
++#define BT_RCM_S_AHB        0x0001f008u
++#define BT_RCU_SE_CLK       0x0001f274u	/* wrap0_s1 branch halt */
++#define BT_RCG_SE_CLK       0x0001f278u	/* wrap0_s1 cmd_rcgr */
++
++/* RCG2 registers, off cmd_rcgr; wrap0_s1: mnd_width 16, hid_width 5. */
++#define RCG_CMD         0x00
++#define RCG_CMD_UPDATE  BIT(0)
++#define RCG_CFG         0x04
++#define RCG_CFG_SRC_DIV_SHIFT   0
++#define RCG_CFG_SRC_SEL_SHIFT   8
++#define RCG_CFG_SRC_SEL_MASK    (0x7u << RCG_CFG_SRC_SEL_SHIFT)
++#define RCG_CFG_MODE_SHIFT      12
++#define RCG_CFG_MODE_DUAL_EDGE  (2u << RCG_CFG_MODE_SHIFT)
++#define RCG_M           0x08
++#define RCG_N           0x0c
++#define RCG_D           0x10
++#define RCG_MASK16      0xffffu
++
++/* 7372800 = 300 MHz (GPLL0_OUT_EVEN, gcc_parent_map_1 cfg 2) * 384 / 15625.
++ * SRC_DIV field 1 = divide by 1; SRC_SEL field 2 = GPLL0_OUT_EVEN. */
++#define BT_RCG_RATE     7372800u
++#define BT_RCG_SRC_DIV  1u
++#define BT_RCG_SRC_SEL  2u
++#define BT_RCG_M        384u
++#define BT_RCG_N        15625u
++
++/* GENI SE registers (msm-geni-se.h). */
++#define SE_GENI_STATUS            0x040u
++#define SE_GENI_M_CLK_CFG         0x048u	/* SER_CLK_EN | div<<4 */
++#define SE_GENI_S_CLK_CFG         0x04cu
++#define SE_GENI_FW_REVISION       0x068u	/* proto = bits15:8, UART = 2 */
++#define SE_GENI_BYTE_GRAN         0x254u
++#define SE_GENI_DMA_MODE_EN       0x258u
++#define SE_GENI_TX_PACKING_CFG0   0x260u
++#define SE_GENI_TX_PACKING_CFG1   0x264u
++#define SE_GENI_RX_PACKING_CFG0   0x284u
++#define SE_GENI_RX_PACKING_CFG1   0x288u
++#define SE_GENI_CFG_REG80         0x240u
++#define SE_GENI_IRQ_EN            0xe1cu	/* SE_IRQ_EN */
++#define SE_GENI_GSI_EVENT_EN      0xe18u
++#define SE_GENI_CGC_CTRL          0x028u
++#define SE_GENI_DMA_GENERAL_CFG   0xe30u
++#define SE_GENI_OUTPUT_CTRL       0x024u
++#define SE_GENI_FORCE_DEFAULT     0x020u
++#define SE_GENI_M_IRQ_EN          0x614u
++#define SE_GENI_M_IRQ_STATUS      0x610u
++#define SE_GENI_M_IRQ_CLEAR       0x618u
++#define SE_GENI_S_IRQ_EN          0x644u
++#define SE_GENI_S_IRQ_STATUS      0x640u
++#define SE_GENI_S_IRQ_CLEAR       0x648u
++#define SE_GENI_M_CMD0            0x600u
++#define SE_GENI_M_CMD_CTRL_REG    0x604u
++#define SE_GENI_S_CMD0            0x630u
++#define SE_GENI_S_CMD_CTRL_REG    0x634u
++#define SE_GENI_TX_FIFO           0x700u
++#define SE_GENI_RX_FIFO           0x780u
++#define SE_GENI_TX_FIFO_STATUS    0x800u
++#define SE_GENI_RX_FIFO_STATUS    0x804u
++#define SE_GENI_TX_WATERMARK      0x80cu
++#define SE_GENI_RX_WATERMARK      0x810u
++#define SE_GENI_RX_RFR_WATERMARK  0x814u
++
++/* SE_UART registers (msm_geni_serial.c). */
++#define SE_UART_LOOPBACK_CFG      0x22cu
++#define SE_UART_TX_TRANS_CFG      0x25cu	/* bit1 UART_CTS_MASK = ignore CTS */
++#define SE_UART_TX_PARITY_CFG     0x2a4u
++#define SE_UART_RX_PARITY_CFG     0x2a8u
++#define SE_UART_TX_WORD_LEN       0x268u
++#define SE_UART_TX_STOP_BIT_LEN   0x26cu
++#define SE_UART_TX_TRANS_LEN      0x270u
++#define SE_UART_RX_TRANS_CFG      0x280u
++#define SE_UART_RX_WORD_LEN       0x28cu
++#define SE_UART_RX_STALE_CNT      0x294u
++#define SE_UART_MANUAL_RFR        0x2acu
++
++#define UART_CTS_MASK             BIT(1)
++#define TX_STOP_BIT_LEN_1         0u
++#define UART_START_TX             0x1u
++#define UART_START_READ           0x1u
++#define UART_PARAM_RFR_OPEN       BIT(7)
++#define M_OPCODE_SHFT             27u
++#define S_OPCODE_SHFT             27u
++#ifndef BIT
++#define BIT(n) (1u << (n))
++#endif
++#ifndef GENMASK
++#define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
++#endif
++#define S_OPCODE_MSK           GENMASK(31, 27)
++#define M_PARAMS_MSK              GENMASK(26, 0)
++#define S_PARAMS_MSK              GENMASK(26, 0)
++#define M_GENI_CMD_ABORT          BIT(1)
++#define S_GENI_CMD_CANCEL         BIT(2)
++
++#define SE_STATUS_M_CMD_ACTIVE    BIT(0)
++#define SE_STATUS_S_CMD_ACTIVE    BIT(12)
++#define SE_STATUS_TX_FIFO_DEPTH_SHFT  16
++#define SE_STATUS_TX_FIFO_DEPTH_MSK   GENMASK(5, 0)
++#define SE_STATUS_TX_FIFO_WIDTH_SHFT  24
++#define SE_STATUS_TX_FIFO_WIDTH_MSK   GENMASK(5, 0)
++
++#define TX_FIFO_WC_MSK        GENMASK(27, 0)
++#define RX_FIFO_WC_MSK        GENMASK(24, 0)
++#define RX_LAST_BYTE_VALID_MSK  GENMASK(30, 28)
++#define RX_LAST_BYTE_VALID_SHFT 28
++#define RX_LAST                 BIT(31)
++
++/* H4 / QCA EDL constants (copied from btqca.h, self-contained). */
++#define H4_CMD                  0x01u
++#define H4_EVENT                0x04u
++#define QCA_WCN3990_POWERON_PULSE  0xFC
++#define QCA_WCN3990_POWEROFF_PULSE 0xC0
++#define EDL_PATCH_CMD_OPCODE    0xFC00
++#define EDL_PATCH_VER_REQ_CMD   0x19
++#define EDL_CMD_REQ_RES_EVT     0x00
++#define EDL_APP_VER_RES_EVT     0x02
++#define HCI_EV_VENDOR           0xFF
++
++#define BT_RX_BUF_WORDS 16u
++
++static struct {
++	vm_offset_t se, gcc, gpio;
++	bool started, dead, edl_seen, edl_ok;
++	uint32_t tx_fifo_depth;
++	uint32_t product_id, patch_ver, rom_ver, soc_id;
++	uint64_t rx_bytes;
++	uint8_t h4_buf[64];
++	unsigned h4_len;
++	uint8_t h4_expect;
++	bool h4_have_event;
++	/* every complete HCI event: its code, its parameters (first 60 bytes) and a counter */
++	uint32_t ev_count;
++	bool quiet;		/* during the download: no line per vendor event */
++	uint8_t ev_code, ev_len, ev[60];
++	/* after the hand-over to the bridge (veux_bt_host.c): every byte the controller sends, whole H4 packets taken out */
++	bool raw, fw_runs;
++	unsigned raw_count;
++	uint8_t raw_buf[0x4800];
++	bool have_address;
++	uint8_t address[6];	/* most significant byte first; never logged */
++} st;
++static int bt_sleep_chan;
++
++static uint32_t
++bt_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static bool bt_trace;	/* log every register write, 1 s apart (the serial engine init) */
++
++static void
++bt_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	if (bt_trace) {
++		printf("VEUX BT: write %#x = %#x\n", off, val);
++		IOSleep(1000);
++	}
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++bt_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&bt_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++bt_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(bt_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++bt_gpio(unsigned pin, unsigned mux, unsigned pull, bool out, bool high)
++{
++	uint32_t off = (uint32_t)pin * 0x1000u;
++	uint32_t cfg = bt_rd(st.gpio, off);
++	if (out) {
++		/* Set the desired latch before enabling output. */
++		bt_wr(st.gpio, off + 4u,
++		    (bt_rd(st.gpio, off + 4u) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (out ? 0x200u : 0u); /* drive = 0 => 2 mA */
++	bt_wr(st.gpio, off, cfg);
++}
++
++/*
++ * Each step logged. With veuxbtstep=1, then 3 s, so the log on disk (ufslogsecs=1) shows the last step reached: a
++ * bring-up aid that was always on until xnu 0040, 6 steps = 18 s of every boot, the Bluetooth address (and the
++ * SpringBoard restart it brings) at 28 s instead of about 10.
++ */
++static void
++bt_step(const char *what)
++{
++	static int slow = -1;
++	if (slow < 0) {
++		slow = 0;
++		(void)PE_parse_boot_argn("veuxbtstep", &slow, sizeof(slow));
++	}
++	printf("VEUX BT: step %s\n", what);
++	if (slow) {
++		bt_wait(3000);
++	}
++}
++
++static bool
++bt_clocks(void)
++{
++	/* Vote wrap0 m/s ahb and wrap0_s1 SE clocks. */
++	bt_wr(st.gcc, BT_GCC_VOTE,
++	    bt_rd(st.gcc, BT_GCC_VOTE) |
++	    BT_VOTE_M_AHB | BT_VOTE_S_AHB | BT_VOTE_SE_CLK | BT_VOTE_CORE | BT_VOTE_CORE_2X);
++	/*
++	 * The wrapper's core clocks too: Linux's qcom-geni-se enables them (the QUP wrapper's
++	 * "core" and "core2x") before any serial engine is touched. On the phone (10/12/2026)
++	 * the bring-up without them, once past the clock check, panicked the kernel before the
++	 * log reached the disk.
++	 */
++
++	/* Program wrap0_s1 RCG to 7372800 Hz off GPLL0_OUT_EVEN (300 MHz). */
++	uint32_t rcg = BT_RCG_SE_CLK;
++	uint32_t cfg = bt_rd(st.gcc, rcg + RCG_CFG);
++	cfg = (cfg & ~0x10371fu) | (BT_RCG_SRC_DIV << RCG_CFG_SRC_DIV_SHIFT) |
++	    (BT_RCG_SRC_SEL << RCG_CFG_SRC_SEL_SHIFT) | RCG_CFG_MODE_DUAL_EDGE;
++	bt_wr(st.gcc, rcg + RCG_M, BT_RCG_M);
++	bt_wr(st.gcc, rcg + RCG_N, (~(BT_RCG_N - BT_RCG_M)) & RCG_MASK16);
++	{
++		uint32_t d_val = BT_RCG_N;
++		uint32_t n2m = (BT_RCG_N - BT_RCG_M) * 2u;
++		if (d_val < BT_RCG_M) {
++			d_val = BT_RCG_M;
++		}
++		if (d_val > n2m) {
++			d_val = n2m;
++		}
++		bt_wr(st.gcc, rcg + RCG_D, (~d_val) & RCG_MASK16);
++	}
++	bt_wr(st.gcc, rcg + RCG_CFG, cfg);
++	bt_wr(st.gcc, rcg + RCG_CMD,
++	    bt_rd(st.gcc, rcg + RCG_CMD) | RCG_CMD_UPDATE);
++	if (!bt_wait_clear(st.gcc, rcg + RCG_CMD, RCG_CMD_UPDATE)) {
++		printf("VEUX BT: RCG update timeout\n");
++		return false;
++	}
++	const uint32_t branches[] = {BT_RCM_M_AHB, BT_RCM_S_AHB, 0x1f00cu, 0x1f014u, BT_RCU_SE_CLK};
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		/*
++		 * Linux clk-branch.c: a branch with hardware clock gating on (HW_CTL, bit 1 of its
++		 * register; hwcg_bit 1 for the QUP AHB branches in gcc-sm6375.c) is not checked: it
++		 * reads off while idle. On the phone (10/12/2026) s_ahb read 0x8000000a and the bring-up
++		 * stopped here.
++		 */
++		if (bt_rd(st.gcc, branches[i]) & 0x2u) {
++			continue;
++		}
++		if (!bt_wait_clear(st.gcc, branches[i], 1u << 31)) {
++			printf("VEUX BT: GCC branch %#x halted (%#x)\n", branches[i],
++			    bt_rd(st.gcc, branches[i]));
++			return false;
++		}
++	}
++
++	/* SE clock = 7372800 / 4 = 1843200 Hz = 115200 * 16 (also exact at 2400). */
++	bt_wr(st.se, SE_GENI_M_CLK_CFG, BIT(0) | (4u << 4));
++	bt_wr(st.se, SE_GENI_S_CLK_CFG, BIT(0) | (4u << 4));
++	(void)bt_rd(st.se, SE_GENI_M_CLK_CFG);
++
++	uint32_t proto = (bt_rd(st.se, SE_GENI_FW_REVISION) >> 8u) & 0xffu;
++	printf("VEUX BT: vote=%#x rcg_cfg=%#x m=%#x n=%#x d=%#x proto=%u\n",
++	    bt_rd(st.gcc, BT_GCC_VOTE),
++	    bt_rd(st.gcc, rcg + RCG_CFG),
++	    bt_rd(st.gcc, rcg + RCG_M),
++	    bt_rd(st.gcc, rcg + RCG_N),
++	    bt_rd(st.gcc, rcg + RCG_D),
++	    proto);
++	return true;
++}
++
++static void
++bt_se_init(void)
++{
++	vm_offset_t se = st.se;	/* 64-bit: a uint32_t here truncated the address (the panic of 10/12/2026) */
++	uint32_t val;
++
++	/* Mirror geni_se_irq_clear + io_init + io_set_mode, polled. */
++	bt_wr(se, SE_GENI_GSI_EVENT_EN, 0);
++	bt_wr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	bt_wr(se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++	val = bt_rd(se, SE_GENI_IRQ_EN);
++	val |= BIT(0) | BIT(1) | BIT(2) | BIT(3);
++	bt_wr(se, SE_GENI_IRQ_EN, val);
++	val = bt_rd(se, SE_GENI_DMA_MODE_EN);
++	val &= ~BIT(0);
++	bt_wr(se, SE_GENI_DMA_MODE_EN, val);
++	bt_wr(se, SE_GENI_GSI_EVENT_EN, 0);
++
++	val = bt_rd(se, SE_GENI_CGC_CTRL);
++	val |= GENMASK(6, 0);
++	bt_wr(se, SE_GENI_CGC_CTRL, val);
++	val = bt_rd(se, SE_GENI_DMA_GENERAL_CFG);
++	val |= 0x0fu;
++	bt_wr(se, SE_GENI_DMA_GENERAL_CFG, val);
++	bt_wr(se, SE_GENI_OUTPUT_CTRL, GENMASK(6, 0));
++	bt_wr(se, SE_GENI_FORCE_DEFAULT, BIT(0));
++
++	st.tx_fifo_depth =
++	    (bt_rd(se, SE_GENI_STATUS) >> SE_STATUS_TX_FIFO_DEPTH_SHFT) &
++	    SE_STATUS_TX_FIFO_DEPTH_MSK;
++	if (!st.tx_fifo_depth) {
++		st.tx_fifo_depth = 16;
++	}
++
++	/* UART line: 8N1, no parity, CTS ignored, words=8 bits, 1 stop bit. */
++	bt_wr(se, SE_UART_LOOPBACK_CFG, 0);
++	bt_wr(se, SE_UART_TX_TRANS_CFG, UART_CTS_MASK);
++	bt_wr(se, SE_UART_TX_PARITY_CFG, 0);
++	bt_wr(se, SE_UART_RX_PARITY_CFG, 0);
++	bt_wr(se, SE_UART_TX_WORD_LEN, 8);
++	bt_wr(se, SE_UART_RX_WORD_LEN, 8);
++	bt_wr(se, SE_UART_TX_STOP_BIT_LEN, TX_STOP_BIT_LEN_1);
++	bt_wr(se, SE_UART_RX_STALE_CNT, 160u); /* STALE_COUNT */
++	bt_wr(se, SE_GENI_TX_WATERMARK, 2u);
++
++	/* Packing: TX 8x1 (one byte per FIFO word, no padding), RX 8x4. */
++	bt_wr(se, SE_GENI_TX_PACKING_CFG0, 0x0000000fu);
++	bt_wr(se, SE_GENI_TX_PACKING_CFG1, 0x00000000u);
++	bt_wr(se, SE_GENI_RX_PACKING_CFG0, 0x0004380eu);
++	bt_wr(se, SE_GENI_RX_PACKING_CFG1, 0x000c3e0eu);
++
++	val = bt_rd(se, SE_GENI_M_IRQ_EN);
++	val |= BIT(0) | GENMASK(6, 1) | BIT(26) | BIT(27) | BIT(30);
++	bt_wr(se, SE_GENI_M_IRQ_EN, val);
++	val = bt_rd(se, SE_GENI_S_IRQ_EN);
++	val |= BIT(0) | GENMASK(5, 1) | GENMASK(13, 9) | GENMASK(29, 24);
++	bt_wr(se, SE_GENI_S_IRQ_EN, val);
++
++	/* Drop any RX data inherited from earlier owners. */
++	(void)bt_rd(se, SE_GENI_RX_FIFO_STATUS);
++	while (bt_rd(se, SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK) {
++		(void)bt_rd(se, SE_GENI_RX_FIFO);
++	}
++}
++
++static void
++bt_set_baud(unsigned baud)
++{
++	uint32_t div = BT_RCG_RATE / (baud * 16u); /* 2400 -> 192, 115200 -> 4 */
++	uint32_t cfg = BIT(0) | (div << 4);
++	bt_wr(st.se, SE_GENI_M_CLK_CFG, cfg);
++	bt_wr(st.se, SE_GENI_S_CLK_CFG, cfg);
++	(void)bt_rd(st.se, SE_GENI_M_CLK_CFG);
++	printf("VEUX BT: baud=%u div=%u\n", baud, div);
++}
++
++static bool
++bt_tx(const uint8_t *data, unsigned n)
++{
++	bt_wr(st.se, SE_UART_TX_TRANS_LEN, n);
++	bt_wr(st.se, SE_GENI_M_CMD0, UART_START_TX << M_OPCODE_SHFT);
++	__asm__ volatile("dmb osh" ::: "memory");
++
++	unsigned sent = 0;
++	while (sent < n) {
++		bool room = false;
++		for (unsigned i = 0; i < 200000; ++i) {
++			if ((bt_rd(st.se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MSK) <
++			    st.tx_fifo_depth) {
++				room = true;
++				break;
++			}
++			delay(1);
++		}
++		if (!room) {
++			printf("VEUX BT: TX FIFO stall\n");
++			return false;
++		}
++		/*
++		 * One byte per FIFO word: TX_PACKING_CFG is 8x1 (bt_se_init). On the phone (10/12/2026)
++		 * four bytes per word sent only two words for the 5-byte EDL request while TX_TRANS_LEN
++		 * said 5, and the command never finished ("TX done timeout"); the 1-byte pulses worked.
++		 */
++		bt_wr(st.se, SE_GENI_TX_FIFO, data[sent]);
++		sent += 1;
++	}
++
++	bool done = false;
++	for (unsigned i = 0; i < 200000; ++i) {
++		if (bt_rd(st.se, SE_GENI_M_IRQ_STATUS) & BIT(0)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done) {
++		bt_wr(st.se, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
++		printf("VEUX BT: TX done timeout\n");
++		return false;
++	}
++	bt_wr(st.se, SE_GENI_M_IRQ_CLEAR, BIT(0));
++	return true;
++}
++
++static void
++bt_start_rx(void)
++{
++	vm_offset_t se = st.se;	/* 64-bit: a uint32_t here truncated the address (the panic of 10/12/2026) */
++	if (bt_rd(se, SE_GENI_STATUS) & SE_STATUS_S_CMD_ACTIVE) {
++		bt_wr(se, SE_GENI_S_CMD_CTRL_REG, S_GENI_CMD_CANCEL);
++		bt_wait_clear(se, SE_GENI_STATUS, SE_STATUS_S_CMD_ACTIVE);
++	}
++	uint32_t s_cmd = bt_rd(se, SE_GENI_S_CMD0);
++	s_cmd &= ~(S_OPCODE_MSK | S_PARAMS_MSK);
++	s_cmd |= (UART_START_READ << S_OPCODE_SHFT) |
++	    (UART_PARAM_RFR_OPEN & S_PARAMS_MSK);
++	bt_wr(se, SE_GENI_S_CMD0, s_cmd);
++}
++
++/* The event in h4_buf is complete: keep a copy for whoever waits on a command's answer. */
++static void
++bt_event_done(void)
++{
++	unsigned n = st.h4_buf[2];
++	if (n > sizeof(st.ev)) {
++		n = sizeof(st.ev);
++	}
++	if (n > sizeof(st.h4_buf) - 3u) {
++		n = sizeof(st.h4_buf) - 3u;
++	}
++	st.ev_code = st.h4_buf[1];
++	st.ev_len = st.h4_buf[2];
++	memcpy(st.ev, st.h4_buf + 3, n);
++	__atomic_add_fetch(&st.ev_count, 1, __ATOMIC_RELEASE);
++}
++
++static void
++bt_rx_drain(bool drop)
++{
++	uint32_t status = bt_rd(st.se, SE_GENI_RX_FIFO_STATUS);
++	unsigned wc = (unsigned)(status & RX_FIFO_WC_MSK);
++	if (!wc) {
++		return;
++	}
++	if (wc > BT_RX_BUF_WORDS) {
++		wc = BT_RX_BUF_WORDS;
++	}
++	unsigned rbv = (status & RX_LAST_BYTE_VALID_MSK) >>
++	    RX_LAST_BYTE_VALID_SHFT;
++	bool last = (status & RX_LAST) != 0u;
++	unsigned bytes = (wc - 1u) * 4u;
++	bytes += (last && rbv) ? rbv : 4u;
++
++	uint32_t buf[BT_RX_BUF_WORDS];
++	for (unsigned i = 0; i < wc; ++i) {
++		buf[i] = bt_rd(st.se, SE_GENI_RX_FIFO);
++	}
++	st.rx_bytes += bytes;
++	if (drop) {
++		return;
++	}
++	const uint8_t *p = (const uint8_t *)buf;
++	if (st.raw) {
++		unsigned room = (unsigned)sizeof(st.raw_buf) - st.raw_count;
++		if (bytes > room) {
++			printf("VEUX BT: RX buffer full, %u bytes dropped\n", bytes - room);
++			bytes = room;
++		}
++		memcpy(st.raw_buf + st.raw_count, p, bytes);
++		st.raw_count += bytes;
++		return;
++	}
++	for (unsigned i = 0; i < bytes; ++i) {
++		uint8_t b = p[i];
++
++		switch (st.h4_expect) {
++		case 0: /* type */
++			st.h4_len = 0;
++			if (b == H4_EVENT) {
++				st.h4_buf[st.h4_len++] = b;
++				st.h4_expect = 1;
++			}
++			break;
++		case 1: /* event code: every event is kept (st.ev); vendor ones also parsed below */
++			st.h4_buf[st.h4_len++] = b;
++			st.h4_have_event = b == HCI_EV_VENDOR;
++			st.h4_expect = 2;
++			break;
++		case 2: /* length */
++			st.h4_buf[st.h4_len++] = b;
++			st.h4_expect = 3;
++			if (b == 0) {
++				bt_event_done();
++				st.h4_expect = 0;
++			}
++			break;
++		case 3: /* payload */
++			if (st.h4_len < sizeof(st.h4_buf)) {
++				st.h4_buf[st.h4_len] = b;
++			}
++			st.h4_len++;
++			if (st.h4_len >= 3u + st.h4_buf[2]) {
++				bt_event_done();
++			}
++			if (st.h4_have_event && st.h4_len >= 3u + st.h4_buf[2] && st.h4_len <= sizeof(st.h4_buf)) {
++				const uint8_t *pl = st.h4_buf + 3;
++				if (pl[0] == EDL_CMD_REQ_RES_EVT &&
++				    pl[1] == EDL_APP_VER_RES_EVT &&
++				    st.h4_len >= 3u + st.h4_buf[2]) {
++					const uint8_t *v = pl + 2;
++					st.product_id = (uint32_t)v[0] |
++					    ((uint32_t)v[1] << 8) |
++					    ((uint32_t)v[2] << 16) |
++					    ((uint32_t)v[3] << 24);
++					st.patch_ver = (uint32_t)v[4] | ((uint32_t)v[5] << 8);
++					st.rom_ver = (uint32_t)v[6] | ((uint32_t)v[7] << 8);
++					st.soc_id = (uint32_t)v[8] |
++					    ((uint32_t)v[9] << 8) |
++					    ((uint32_t)v[10] << 16) |
++					    ((uint32_t)v[11] << 24);
++					st.edl_seen = true;
++					st.edl_ok = true;
++					printf("VEUX BT: EDL version cresp=%u rtype=%u "
++					    "product=0x%08x patch=%u rom=%u soc=0x%08x\n",
++					    pl[0], pl[1], st.product_id, st.patch_ver,
++					    st.rom_ver, st.soc_id);
++				} else if (!st.quiet) {
++					printf("VEUX BT: vendor event cresp=%u rtype=%u len=%u\n",
++					    pl[0], pl[1], st.h4_buf[2]);
++				}
++				st.edl_seen = true;
++				st.h4_expect = 0;
++				st.h4_have_event = false;
++			} else if (st.h4_len >= 3u + st.h4_buf[2]) {
++				st.h4_expect = 0;	/* another event, or a vendor one longer than the buffer */
++				st.h4_have_event = false;
++			}
++			break;
++		}
++	}
++}
++
++
++/*
++ * Firmware download (part of veuxbt, on by default), as Qualcomm's controllers take it over the UART in their
++ * download mode ("EDL"), the way Linux's btqca sends it; written from that behaviour, not its code.
++ * The phone's own files, read only from its bluetooth_a partition (FAT16): the ROM patch
++ * apbtfwNN.tlv, then the configuration apnvNN.bin (both in /image), NN = (soc >> 4 & 0xf0) | (soc & 0xf) from the
++ * version reply (soc 0x40020150 on the phone: NN = 10). Each file goes whole, in segments of at most
++ * 243 bytes, each one HCI vendor command 0xfc00 with parameters {0x1e, segment length, bytes}. The
++ * chip answers each with a vendor event {cresp 0, rtype 4, status}, unless the patch's header says
++ * not to (its download mode, byte 14: 1 no vendor event, 2 no command complete, 3 neither); a
++ * status other than 0 stops the download. In the configuration, before it is sent: its UART tag set to
++ * 115200 and no in-band sleep (bt_nvm_fix). Then HCI_Reset and HCI_Read_Local_Version_Information: answered = the firmware runs.
++ * The BD address is never read or logged.
++ */
++#define BT_FW_MAX	(256u * 1024u)
++static uint8_t bt_fw[BT_FW_MAX];
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++
++static uint32_t
++bt_fw_load(const char *name)
++{
++	uint32_t cl = 0, size = 0;
++	int err = veux_fat_lookup(name, &cl, &size);
++	if (err || size == 0 || size > BT_FW_MAX) {
++		printf("VEUX BT: %s: %s (%d, %u bytes)\n", name, err ? "not found" : "bad size", err, size);
++		return 0;
++	}
++	err = veux_fat_read(cl, size, 0, bt_fw, size);
++	if (err) {
++		printf("VEUX BT: %s: read error %d\n", name, err);
++		return 0;
++	}
++	return size;
++}
++
++/*
++ * The address chosen before the controller runs (veux_bt_init, before launchd), so that MobileGestalt's bluetooth is
++ * true from SpringBoard's first question: tag 2 (6 bytes, least significant first) of the NVM file the firmware
++ * download sends later (image/apnv10.bin: NN = 10 from this phone's SoC id 0x40020150), else a random static one, given
++ * to the controller later (bt_address). Never logged.
++ */
++extern void veux_bt_publish_early(const uint8_t address[6]);
++static uint8_t bt_early_kind;	/* 0 none, 1 the NVM's, 2 random */
++static const uint8_t qca_default[6] = {0x00, 0x00, 0x00, 0x00, 0x5a, 0xad};
++
++static void
++bt_early_address(void)
++{
++	uint8_t a[6] = {0};
++	uint32_t size = veux_fat_open("bluetooth_a") == 0 ? bt_fw_load("image/apnv10.bin") : 0;
++	for (uint32_t off = 4; off + 12u + 6u <= size && bt_early_kind == 0; off++) {
++		const uint8_t *h = bt_fw + off;
++		if (h[0] != 2 || h[1] != 0 || h[2] != 6 || h[3] != 0) {
++			continue;
++		}
++		bool zero = true;
++		for (unsigned k = 4; k < 12; k++) {
++			zero &= h[k] == 0;
++		}
++		if (!zero) {
++			continue;
++		}
++		for (int i = 0; i < 6; i++) {
++			a[i] = h[12 + 5 - i];
++		}
++		bool none = (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0 || memcmp(a, qca_default, 6) == 0;
++		printf("VEUX BT: early address: NVM tag 2 at %u: %s\n", off, none ? "none of the phone's" : "taken");
++		if (!none) {
++			bt_early_kind = 1;
++		}
++		break;
++	}
++	if (bt_early_kind == 0) {
++		read_random(a, sizeof(a));
++		a[0] |= 0xc0;	/* random static: the two top bits set */
++		bt_early_kind = 2;
++		printf("VEUX BT: early address: a random static one (NVM %u bytes), for the controller later\n", size);
++	}
++	memcpy(st.address, a, 6);
++	veux_bt_publish_early(a);
++}
++
++/* Wait up to ms for an event after count `before`; true if one came. */
++static bool
++bt_event_wait(uint32_t before, unsigned ms)
++{
++	for (unsigned t = 0; t < ms; t += 2) {
++		bt_rx_drain(false);
++		if (__atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE) != before) {
++			return true;
++		}
++		delay(2000);
++	}
++	return false;
++}
++
++/* Send one HCI command (opcode, parameters) and wait for its first answer. */
++static bool
++bt_hci(uint16_t opcode, const uint8_t *par, uint8_t n, unsigned ms)
++{
++	uint8_t cmd[4 + 255];
++	cmd[0] = H4_CMD;
++	cmd[1] = (uint8_t)opcode;
++	cmd[2] = (uint8_t)(opcode >> 8);
++	cmd[3] = n;
++	if (n) {
++		memcpy(cmd + 4, par, n);
++	}
++	uint32_t before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++	if (!bt_tx(cmd, 4u + n)) {
++		return false;
++	}
++	if (ms == 0) {
++		return true;
++	}
++	if (opcode == 0xfc00) {
++		return bt_event_wait(before, ms);
++	}
++	/* the command complete (0x0e) or status (0x0f) of this opcode; skip others (k40 on the phone: the
++	 * version request took a late 4-byte command complete as its answer) */
++	for (unsigned t = 0; t < ms; t += 2) {
++		if (bt_event_wait(before, 2)) {
++			before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++			uint16_t op = st.ev_code == 0x0e ? (uint16_t)(st.ev[1] | st.ev[2] << 8) :
++			    st.ev_code == 0x0f ? (uint16_t)(st.ev[2] | st.ev[3] << 8) : 0;
++			if (op == opcode) {
++				return true;
++			}
++			printf("VEUX BT: while waiting for %#x: event %#x (%u bytes, opcode %#x)\n", opcode, st.ev_code,
++			    st.ev_len, op);
++		}
++	}
++	return false;
++}
++
++static bool
++bt_fw_send(const char *what, uint32_t size, uint8_t mode)
++{
++	unsigned segs = 0, vse = 0, cc = 0, silent = 0;
++	for (uint32_t off = 0; off < size; off += 243u) {
++		uint8_t n = (uint8_t)(size - off > 243u ? 243u : size - off);
++		uint8_t par[2 + 243];
++		par[0] = 0x1e;		/* EDL_PATCH_TLV_REQ_CMD */
++		par[1] = n;
++		memcpy(par + 2, bt_fw + off, n);
++		uint32_t before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++		if (!bt_hci(0xfc00, par, (uint8_t)(n + 2u), 0)) {
++			printf("VEUX BT: %s: segment %u not sent\n", what, segs);
++			return false;
++		}
++		segs++;
++		/* mode 1 or 3: no vendor event comes; still drain what does */
++		if (!bt_event_wait(before, (mode == 1 || mode == 3) ? 10u : 300u)) {
++			silent++;
++			continue;
++		}
++		if (st.ev_code == HCI_EV_VENDOR) {
++			vse++;
++			if (st.ev_len >= 3 && (st.ev[0] != 0x00 || st.ev[1] != 0x04 || st.ev[2] != 0)) {
++				printf("VEUX BT: %s: segment %u (offset %u) refused: cresp %#x rtype %#x status %#x\n", what,
++				    segs, off, st.ev[0], st.ev[1], st.ev[2]);
++				return false;
++			}
++		} else if (st.ev_code == 0x0e) {
++			cc++;
++		}
++		/* a command complete may follow the vendor event: take it now */
++		uint32_t b2 = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++		if (bt_event_wait(b2, 4) && st.ev_code == 0x0e) {
++			cc++;
++		}
++	}
++	printf("VEUX BT: %s: %u bytes in %u segments sent (mode %u): %u vendor events, %u command completes, %u unanswered\n",
++	    what, size, segs, mode, vse, cc, silent);
++	return true;
++}
++
++/*
++ * The configuration's UART tag (17): {flags, ?, speed code, ...}, 12-byte tag header (id, length, 8
++ * reserved zero bytes). The phone's apnv10.bin is a type-4 file (an extra 22-byte header before the
++ * tags; its other entries are not all in that one layout), so the tag is found by its own pattern
++ * rather than by walking. On the phone's file its data starts 82 01 11: bit 7 of the first byte is the
++ * chip's in-band sleep (which needs the HCI_IBS wake protocol: turned off here), the third the speed
++ * code (0x11 = 3.2 Mbps; set to 0 = 115200, the speed this driver keeps).
++ */
++static void
++bt_nvm_fix(uint32_t size)
++{
++	for (uint32_t off = 4; off + 12u + 3u <= size; off++) {
++		const uint8_t *h = bt_fw + off;
++		uint16_t len = (uint16_t)(h[2] | h[3] << 8);
++		if (h[0] != 17 || h[1] != 0 || len < 3 || len > 32 || off + 12u + len > size) {
++			continue;
++		}
++		bool zero = true;
++		for (unsigned k = 4; k < 12; k++) {
++			zero &= h[k] == 0;
++		}
++		if (!zero) {
++			continue;
++		}
++		uint8_t *data = bt_fw + off + 12;
++		printf("VEUX BT: nvm uart tag at %u: flags %#x -> %#x (in-band sleep off), speed code %#x -> 0 (115200)\n",
++		    off, data[0], data[0] & 0x7fu, data[2]);
++		data[0] &= 0x7fu;
++		data[2] = 0;
++		return;
++	}
++	printf("VEUX BT: nvm: no uart tag found; sent unchanged (the chip may change its speed)\n");
++}
++
++/*
++ * A faster UART for the download (boot-arg veuxbtbaud, default 460800; 0 or 115200: off). The patch is 56 KB in 231
++ * segments, each answered twice: at 115200 that is most of the 87 s before the Bluetooth address (k79). The chip is told
++ * first (EDL_SET_BAUDRATE, HCI 0xfc48 with Qualcomm's speed code: 460800 = 7, 230400 = 5; Linux's hci_qca.c), then the
++ * host. The SE clock is 7372800 Hz: 460800 * 16 at divider 1 is the most it gives without another clock. The WCN3990
++ * answers with a vendor event at the new speed (bt_hci skips it). After the download the UART goes back to 115200
++ * (bt_speed_down), the speed the hand-over to iOS was proven at: no flow control here, and the RX FIFO is read every
++ * 5 ms at most.
++ */
++static unsigned bt_baud = 115200;
++
++static uint64_t
++bt_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000u;
++}
++
++static bool
++bt_speed_to(unsigned baud)
++{
++	uint8_t code = baud == 115200 ? 0 : baud == 230400 ? 5 : baud == 460800 ? 7 : 0xff;
++	if (code == 0xff || BT_RCG_RATE % (baud * 16u) != 0) {
++		printf("VEUX BT: baud %u: not one this UART can make\n", baud);
++		return false;
++	}
++	const uint8_t cmd[5] = {H4_CMD, 0x48, 0xfc, 0x01, code};
++	if (!bt_tx(cmd, sizeof(cmd))) {
++		return false;
++	}
++	bt_wait(10);
++	bt_set_baud(baud);
++	bt_baud = baud;
++	bt_wait(50);
++	return true;
++}
++
++static unsigned bt_attempt;	/* (step 25) 0 first; a retry downloads at 115200 */
++
++static void
++bt_speed_up(void)
++{
++	unsigned baud = 460800;
++	(void)PE_parse_boot_argn("veuxbtbaud", &baud, sizeof(baud));
++	if (bt_attempt > 0) {
++		baud = 115200;
++	}
++	if (baud == 0 || baud == 115200) {
++		return;
++	}
++	if (!bt_speed_to(baud)) {
++		return;
++	}
++	/* answered at the new speed? HCI_Read_Local_Version_Information is in the ROM too */
++	if (!bt_hci(0x1001, NULL, 0, 1000)) {
++		printf("VEUX BT: no answer at %u baud: back to 115200\n", baud);
++		bt_set_baud(115200);
++		bt_baud = 115200;
++		bt_wait(50);
++		return;
++	}
++	printf("VEUX BT: UART at %u baud for the download\n", baud);
++}
++
++/* back to 115200 once the firmware runs; true if the controller answers there */
++static bool
++bt_speed_down(void)
++{
++	if (bt_baud == 115200) {
++		return true;
++	}
++	unsigned was = bt_baud;
++	(void)bt_speed_to(115200);
++	bool ok = bt_hci(0x1001, NULL, 0, 1000);
++	printf("VEUX BT: UART back from %u to 115200 baud: %s\n", was, ok ? "answered" : "NO answer");
++	return ok;
++}
++
++static void
++bt_firmware(void)
++{
++	if (!st.edl_ok) {
++		printf("VEUX BT: firmware: no version reply, not downloading\n");
++		return;
++	}
++	unsigned nn = ((st.soc_id >> 4) & 0xf0u) | (st.soc_id & 0xfu);
++	char patch[32], nvm[32];
++	snprintf(patch, sizeof(patch), "image/apbtfw%02x.tlv", nn);
++	snprintf(nvm, sizeof(nvm), "image/apnv%02x.bin", nn);
++	if (veux_fat_open("bluetooth_a")) {
++		return;
++	}
++	st.quiet = true;
++	uint32_t size = bt_fw_load(patch);
++	if (size < 16 || bt_fw[0] != 1) {
++		printf("VEUX BT: %s: not a ROM patch TLV (type %u, %u bytes)\n", patch, size ? bt_fw[0] : 0, size);
++		st.quiet = false;
++		return;
++	}
++	uint8_t mode = bt_fw[14];
++	printf("VEUX BT: %s: %u bytes, patch version %u, rom build %#x, download mode %u\n", patch, size,
++	    bt_fw[20] | bt_fw[21] << 8, bt_fw[18] | bt_fw[19] << 8, mode);
++	uint64_t t0 = bt_ms();
++	bt_speed_up();
++	if (!bt_fw_send(patch, size, mode)) {
++		st.quiet = false;
++		return;
++	}
++	printf("VEUX BT: %s sent in %llu ms at %u baud\n", patch, (unsigned long long)(bt_ms() - t0), bt_baud);
++	bt_wait(100);
++	size = bt_fw_load(nvm);
++	if (size < 8 || (bt_fw[0] != 2 && bt_fw[0] != 4)) {
++		printf("VEUX BT: %s: not a configuration TLV (type %u, %u bytes)\n", nvm, size ? bt_fw[0] : 0, size);
++		st.quiet = false;
++		return;
++	}
++	bt_nvm_fix(size);
++	bool ok = bt_fw_send(nvm, size, 0);
++	st.quiet = false;
++	if (!ok) {
++		return;
++	}
++	bt_wait(200);
++	bool reset = bt_hci(0x0c03, NULL, 0, 1000);	/* HCI_Reset */
++	if (!reset && bt_baud != 115200) {
++		/* the NVM says 115200 (bt_nvm_fix): after it the chip may already be there */
++		printf("VEUX BT: HCI_Reset: no answer at %u baud; the host to 115200\n", bt_baud);
++		bt_set_baud(115200);
++		bt_baud = 115200;
++		bt_wait(50);
++		reset = bt_hci(0x0c03, NULL, 0, 1000);
++	}
++	if (reset && !bt_speed_down()) {
++		reset = false;
++	}
++	printf("VEUX BT: patch and NVM: %llu ms in all\n", (unsigned long long)(bt_ms() - t0));
++	printf("VEUX BT: HCI_Reset: %s (event %#x, %u bytes: status %#x)\n", reset ? "answered" : "NO answer", st.ev_code,
++	    st.ev_len, st.ev_len >= 4 ? st.ev[3] : 0xffu);
++	bool ver = bt_hci(0x1001, NULL, 0, 1000);	/* HCI_Read_Local_Version_Information */
++	if (ver && st.ev_code == 0x0e && st.ev_len >= 12) {
++		st.fw_runs = true;
++		printf("VEUX BT: firmware runs: HCI version %u, revision %#x, LMP version %u, manufacturer %u, subversion %#x\n",
++		    st.ev[4], st.ev[5] | st.ev[6] << 8, st.ev[7], st.ev[8] | st.ev[9] << 8, st.ev[10] | st.ev[11] << 8);
++	} else {
++		printf("VEUX BT: Read_Local_Version: %s (event %#x, %u bytes)\n", ver ? "odd answer" : "NO answer", st.ev_code,
++		    st.ev_len);
++	}
++}
++
++/*
++ * The hand-over to iOS (part of veuxbt, after the firmware runs): the bridge (veux_bt_host.c, from HakiOS) makes
++ * the service "bluetooth", com.apple.uart.sk.bluetooth, the Skywalk pipe and /dev/btwake for bluetoothd, and carries
++ * whole H4 packets; these are the controller's side, both called only from the bridge's thread. Polled (kick NULL):
++ * the UART at 115200, its RX FIFO read every 5 ms at most.
++ */
++#include "veux_bt_hci.h"
++#include "veux_bt_host.h"
++
++static int
++bt_host_send(const uint8_t *h4, unsigned length)
++{
++	return bt_tx(h4, length) ? 0 : EIO;
++}
++
++static int
++bt_host_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
++{
++	for (unsigned t = 0;; t++) {
++		bt_rx_drain(false);
++		while (st.raw_count > 0) {
++			uint8_t type = st.raw_buf[0];
++			if (type != BT_H4_ACL && type != BT_H4_SCO && type != BT_H4_EVENT && type != BT_H4_ISO) {
++				memmove(st.raw_buf, st.raw_buf + 1, --st.raw_count);	/* (not a packet's start: resync) */
++				return -1;
++			}
++			unsigned n = bt_h4_length(st.raw_buf, st.raw_count);
++			if (n == 0 || n > st.raw_count) {
++				if (st.raw_count == sizeof(st.raw_buf)) {
++					st.raw_count = 0;
++					return -1;
++				}
++				break;
++			}
++			int got = -1;
++			if (n <= room) {
++				memcpy(h4, st.raw_buf, n);
++				got = (int)n;
++			}
++			memmove(st.raw_buf, st.raw_buf + n, st.raw_count - n);
++			st.raw_count -= n;
++			return got;
++		}
++		if (t >= wait_ms) {
++			return 0;
++		}
++		bt_wait(1);
++	}
++}
++
++static const struct board_bt_controller bt_host_controller = {
++	.name = "WCN3990 (UART, SE1)", .send = bt_host_send, .receive = bt_host_receive, .kick = NULL,
++};
++
++bool
++veux_bt_address(uint8_t address[6])
++{
++	if (!st.have_address) {
++		return false;
++	}
++	memcpy(address, st.address, 6);
++	return true;
++}
++
++/*
++ * The controller's address, for the service (bluetoothd's local-mac-address): HCI_Read_BD_ADDR. All zeros, or
++ * 00:00:00:00:5a:ad (the address Qualcomm's NVM files carry when the phone's own is elsewhere, as Linux's btqca knows
++ * it): a random static one instead, given to the controller (EDL_WRITE_BD_ADDR 0xfc14) -- new on every boot. Never
++ * logged, either way.
++ */
++static void
++bt_address(void)
++{
++	uint8_t a[6] = {0};
++	bool ok = bt_hci(0x1009, NULL, 0, 1000) && st.ev_code == 0x0e && st.ev_len >= 10 && st.ev[3] == 0;
++	if (ok) {
++		for (int i = 0; i < 6; i++) {
++			a[i] = st.ev[9 - i];	/* (HCI: least significant first) */
++		}
++	}
++	bool zero = (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0;
++	if (bt_early_kind == 1) {
++		printf("VEUX BT: address: the controller's and the NVM's (published at boot): %s\n",
++		    ok && memcmp(a, st.address, 6) == 0 ? "the same" : "DIFFERENT");
++	}
++	if (!ok || zero || memcmp(a, qca_default, 6) == 0) {
++		uint8_t le[6];
++		if (bt_early_kind == 2) {
++			memcpy(a, st.address, 6);	/* the one published at boot */
++		} else {
++			read_random(a, sizeof(a));
++			a[0] |= 0xc0;	/* random static: the two top bits set */
++		}
++		for (int i = 0; i < 6; i++) {
++			le[i] = a[5 - i];
++		}
++		bool set = bt_hci(0xfc14, le, 6, 1000);
++		printf("VEUX BT: address: %s; a random static one given (%s)\n", !ok ? "not read" : "none of its own",
++		    set ? "answered" : "NO answer");
++	} else {
++		printf("VEUX BT: address: the controller's own\n");
++	}
++	memcpy(st.address, a, 6);
++	st.have_address = true;
++}
++
++static bool
++bt_handover(void)
++{
++	if (!st.fw_runs) {
++		printf("VEUX BT: not handed to iOS: the firmware does not run\n");
++		return false;
++	}
++	bt_address();
++	st.raw_count = 0;
++	st.raw = true;
++	int error = board_bt_start(&bt_host_controller);
++	printf("VEUX BT: handed to iOS: %d\n", error);
++	if (error != 0) {
++		st.raw = false;
++		return false;
++	}
++	return true;
++}
++
++static void
++bt_thread(void *arg, wait_result_t result)
++{
++	unsigned delay_s = 0;
++	int enabled = 1;
++
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("veuxbt", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("veuxbtdelay", &delay_s, sizeof(delay_s));
++	printf("VEUX BT: enable=%d delay=%u\n", enabled, delay_s);
++	if (!enabled) {
++		printf("VEUX BT: disabled (veuxbt=0)\n");
++		goto out;
++	}
++
++	/*
++	 * The supplies first: the RPM thread (veux_rpmglink.c, unless veuxbt=0) switches them on. This waited a fixed 60 s
++	 * until k83, so the controller came after SpringBoard. Now it waits for the RPM's acks, up to 90 s (veuxbtdelay=N:
++	 * N more seconds after that, default 0).
++	 */
++	{
++		uint64_t t0 = bt_ms();
++		unsigned waited = 0;
++		while (!veux_rpm_bt_ready() && waited < 900) {
++			bt_wait(100);
++			waited++;
++		}
++		printf("VEUX BT: supplies %s after %llu ms\n", veux_rpm_bt_ready() ? "on" : "NOT acknowledged",
++		    (unsigned long long)(bt_ms() - t0));
++	}
++	if (delay_s != 0) {
++		bt_wait(delay_s * 1000u);
++	}
++	printf("VEUX BT: mapping GCC/TLMM/SE1\n");
++	st.gcc = ml_io_map(BT_GCC_PA, BT_GCC_SIZE);
++	st.gpio = ml_io_map(BT_GPIO_PA, BT_GPIO_SIZE);
++	st.se = ml_io_map(BT_SE_PA, BT_SE_SIZE);
++	if (!st.gcc || !st.gpio || !st.se) {
++		printf("VEUX BT: MMIO mapping failed\n");
++		goto out;
++	}
++	bt_step("clocks");
++	if (!bt_clocks()) {
++		goto out;
++	}
++	bt_step("gpio");
++	bt_gpio(BT_GPIO_SW_CTRL, 0, 0, true, true); /* BT_SW_CTRL high */
++	bt_gpio(BT_GPIO_CTS, 1, 0, false, false);   /* CTS input */
++	bt_gpio(BT_GPIO_RTS, 1, 2, true, true);     /* RTS out, pull-down */
++	bt_gpio(BT_GPIO_TX, 1, 3, true, true);      /* TX out, pull-up */
++	bt_gpio(BT_GPIO_RX, 1, 0, false, false);    /* RX input */
++	bt_step("serial engine init");
++	/* On the phone (10/12/2026) the kernel panicked inside this step: the serial engine's address
++	 * was truncated to 32 bits (fixed). veuxbttrace=1 logs every register write, 1 s apart. */
++	int trace = 0;
++	(void)PE_parse_boot_argn("veuxbttrace", &trace, sizeof(trace));
++	bt_trace = trace != 0;
++	bt_se_init();
++	bt_trace = false;
++	bt_step("power pulses");
++
++	/* SW_CTRL (vendor DT qcom,bt-sw-ctrl-gpio = gpio69): the WCN3990 drives it high once its
++	 * supplies are up and it has booted; low all along means the chip has no power. */
++	printf("VEUX BT: cts=%u rts=%u sw_ctrl=%u (cfg %#x)\n",
++	    (bt_rd(st.gpio, BT_GPIO_CTS * 0x1000u + 4u) & 1u),
++	    (bt_rd(st.gpio, BT_GPIO_RTS * 0x1000u + 4u) & 1u), (bt_rd(st.gpio, 69u * 0x1000u + 4u) & 1u), bt_rd(st.gpio, 69u * 0x1000u));
++
++	/*
++	 * (step 25) Up to 3 attempts: k104 (twice, 13/12/2026) had the controller refuse a ROM patch segment halfway
++	 * through at 460800 baud ("refused: ... status 0x3"), and Bluetooth stayed off until the next boot. A retry starts
++	 * again from the power pulses (which restart the chip) and downloads at 115200.
++	 */
++again:
++	/* QCN3990: 2400 baud, off pulse; 115200 baud, on pulse; resync RX. */
++	bt_set_baud(2400);
++	bt_baud = 115200;
++	const uint8_t off_pulse = QCA_WCN3990_POWEROFF_PULSE;
++	if (!bt_tx(&off_pulse, 1)) {
++		goto out;
++	}
++	bt_wait(10);
++	bt_set_baud(115200);
++	const uint8_t on_pulse = QCA_WCN3990_POWERON_PULSE;
++	if (!bt_tx(&on_pulse, 1)) {
++		goto out;
++	}
++	bt_wait(100);
++	printf("VEUX BT: after pulses: sw_ctrl=%u cts=%u\n", (bt_rd(st.gpio, 69u * 0x1000u + 4u) & 1u),
++	    (bt_rd(st.gpio, BT_GPIO_CTS * 0x1000u + 4u) & 1u));
++
++	bt_step("rx start");
++	bt_start_rx();
++	bt_rx_drain(true); /* inherited */
++
++	/* EDL version request: HCI command 0xFC00, param 0x19. */
++	const uint8_t edl_cmd[] = {H4_CMD, 0x00, 0xFC, 0x01, EDL_PATCH_VER_REQ_CMD};
++	if (!bt_tx(edl_cmd, sizeof(edl_cmd))) {
++		goto out;
++	}
++	for (unsigned i = 0; i < 100 && !st.edl_seen; ++i) {
++		bt_rx_drain(false);
++		bt_wait(10);
++	}
++	printf("VEUX BT: EDL response %s (rx bytes %llu)\n",
++	    st.edl_seen ? "received" : "none", st.rx_bytes);
++	bt_firmware();
++	if (!st.fw_runs && bt_attempt < 2) {
++		bt_attempt++;
++		printf("VEUX BT: the firmware does not run: attempt %u, from the power pulses, at 115200 baud\n", bt_attempt + 1);
++		st.edl_seen = st.edl_ok = false;
++		bt_wait(200);
++		goto again;
++	}
++	if (bt_handover()) {
++		goto out;	/* (the bridge's thread has the UART now) */
++	}
++
++	while (!st.dead) {
++		bt_rx_drain(false);
++		bt_wait(10);
++	}
++
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++veux_bt_init(void)
++{
++	int enabled = 1;
++	thread_t thread;
++
++	if (st.started) {
++		return;
++	}
++	st.started = true;
++	(void)PE_parse_boot_argn("veuxbt", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("VEUX BT: disabled (veuxbt=0)\n");
++		return;
++	}
++	bt_early_address();
++	kern_return_t kr = kernel_thread_start(bt_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("VEUX BT: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
++
+diff --git a/bsd/dev/veux_bt_hci.h b/bsd/dev/veux_bt_hci.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_bt_hci.h
+@@ -0,0 +1,467 @@
++/*
++ * veux: taken from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/board/bt_hci.h, Apple Public Source License 2.0,
++ * as this kernel), adapted to veux's kernel: unchanged.
++ */
++/*
++ * Bluetooth between Darwin's bluetoothd and a controller that is not Apple's: H4 packets, and what has to be
++ * answered or changed on the way so that bluetoothd, which was written for Broadcom's and Apple's own
++ * controllers, takes the controller it finds. Pure: no hardware, no locks; board/bt_host.c does the moving,
++ * and a test runs these on a host (workbench/bt_hci_test.c, workbench/bt_wcn6750_test.c).
++ *
++ * What bluetoothd asks and what its parsers read was found by HakiOS's MediaTek port (hakios-mt6768,
++ * redwood_btsk.c / redwood_mtkbt_skel.c) and by the OnePlus Nord 2 port of iOS built on it
++ * (frxncyyy/ios-denniz, piece 0721), both under the Apple Public Source License 2.0, from bluetoothd's own
++ * code and the phones' logs. Darwin 27's bluetoothd opens the same things (com.apple.uart.sk.bluetooth,
++ * "marconi-bt" or "bluetooth", transport-encoding, local-mac-address).
++ */
++#ifndef BOARD_BT_HCI_H
++#define BOARD_BT_HCI_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++/* H4: a packet's type, then its header; 1 command, 2 ACL data, 3 SCO data, 4 event, 5 ISO data */
++#define BT_H4_COMMAND           1
++#define BT_H4_ACL               2
++#define BT_H4_SCO               3
++#define BT_H4_EVENT             4
++#define BT_H4_ISO               5
++#define BT_H4_MOST              (5 + 0x3fff)    /* the longest packet there is (ISO) */
++
++/* What is answered or changed, a bit each (bt_quirks=, default BT_Q_DEFAULT) */
++#define BT_Q_VENDOR             0x01u   /* Broadcom's and Apple's vendor commands (OGF 0x3f) answered done, with the data
++                                         * bluetoothd's parsers read after the status; never sent to the controller */
++#define BT_Q_ERRDATA            0x02u   /* Read/Write Default Erroneous Data Reporting answered (the controller may not have it:
++                                         * bluetoothd's HCI initialisation ends with it, and fails without it) */
++#define BT_Q_LE_COMMANDS        0x04u   /* Read Local Supported Commands: the LE commands bluetoothd counts on, and the two above, said */
++#define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) not handed on: bluetoothd takes them for Broadcom's */
++#define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size answered: the one extended-advertising command of the
++                                         * initialisation, after which a controller may refuse legacy LE scanning (Core 5.x, Vol 4 E 3.1.1) */
++#define BT_Q_DEBUG_LOG          0x20u   /* a Qualcomm controller's own log, ACL packets on handle 0x2edc (Linux's hci_qca.c, QCA_DEBUG_HANDLE),
++                                         * not handed on: bluetoothd would take them for a connection's data */
++#define BT_Q_SCAN               0x40u   /* Broadcom's multi-core LE scan (0xfe37, 0xfe29) carried out as HCI's extended scan
++                                         * (0x2041, 0x2042): bt_translate */
++#define BT_Q_ADV_ADDRESS        0x80u   /* an advertising set's random address asked for before the set is made kept, and given it once it
++                                         * is (bt_adv_*) */
++#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
++                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS)
++
++/* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
++static inline unsigned
++bt_h4_length(const uint8_t *b, unsigned have)
++{
++	if (have < 1) {
++		return 0;
++	}
++	switch (b[0]) {
++	case BT_H4_COMMAND:
++	case BT_H4_SCO:
++		return have >= 4 ? 4u + b[3] : 0;
++	case BT_H4_ACL:
++		return have >= 5 ? 5u + (b[3] | ((unsigned)b[4] << 8)) : 0;
++	case BT_H4_EVENT:
++		return have >= 3 ? 3u + b[2] : 0;
++	case BT_H4_ISO:
++		return have >= 5 ? 5u + ((b[3] | ((unsigned)b[4] << 8)) & 0x3fff) : 0;
++	default:
++		return 0;
++	}
++}
++
++/*
++ * What a host wrote, a run of bytes in a queue of ROOM: the length of the whole packet at its head; 0 while it is not
++ * all there yet; -1 when the run cannot be a host's packets (an event, which only a controller sends; a type there is
++ * not; a packet longer than the queue, which would never be whole there) and is to be thrown away.
++ */
++static inline int
++bt_h4_from_host(const uint8_t *q, unsigned have, unsigned room)
++{
++	unsigned n = bt_h4_length(q, have);
++
++	if (have == 0) {
++		return 0;
++	}
++	if (q[0] == BT_H4_EVENT || (have >= 5 && n == 0) || n > room) {
++		return -1;
++	}
++	return n <= have ? (int)n : 0;           /* (n is 0 while its header is not all there) */
++}
++
++/* a command's opcode (H4 type 1), 0 for anything else */
++static inline uint16_t
++bt_opcode(const uint8_t *c, unsigned n)
++{
++	return n >= 4 && c[0] == BT_H4_COMMAND ? (uint16_t)(c[1] | (c[2] << 8)) : 0;
++}
++
++/* Command Complete for OPCODE with status 0 and DATA zero bytes after it, the first FIRST: into EVENT, its length */
++static inline unsigned
++bt_command_complete(uint8_t *event, unsigned room, uint16_t opcode, unsigned data, int first)
++{
++	if (room < 7 + data || data > 255 - 4) {
++		return 0;
++	}
++	event[0] = BT_H4_EVENT;
++	event[1] = 0x0e;
++	event[2] = (uint8_t)(4 + data);
++	event[3] = 1;                           /* (the controller may take one more command) */
++	event[4] = (uint8_t)opcode;
++	event[5] = (uint8_t)(opcode >> 8);
++	event[6] = 0;
++	memset(event + 7, 0, data);
++	if (data != 0 && first >= 0) {
++		event[7] = (uint8_t)first;
++	}
++	return 7 + data;
++}
++
++/*
++ * What bluetoothd (Darwin 27, MobileBluetooth-2701.7.1) reads after the status of a vendor command's answer, for the
++ * Broadcom ("BCM", "SRS") commands it sends a controller that is not Apple's own: each sender hands
++ * OI_HCI_VendorCmd (bluetoothd+0x61e0c) its OCF, its parameters (the first a sub-command, for the families that have
++ * them) and the parser of the answer; a parser of the status alone reads nothing more, _BCM_ByteStreamEventParser drops
++ * the command unless more than one byte follows (bluetoothd then leaves: "VSC stall detected"), and the others assert
++ * ByteStream_NumReadBytesAvail(*pBs) >= N for what they read -- the sum of those is the length here (a parser that
++ * reads less than a longer answer leaves the rest). Byte streams get sixteen, as the MediaTek port gave 0xfce2/0x15.
++ * Made from bluetoothd's code by a script (every call of OI_HCI_VendorCmd, its OCF, first parameter byte and parser);
++ * a sub-command of -1 is any. Apple's own controllers' commands ("ACI") are not here: bluetoothd does not send them to
++ * this one. Anything not here: the status alone.
++ */
++struct bt_vendor_answer {
++	uint16_t opcode;
++	int16_t sub;
++	uint16_t length;
++};
++
++static const struct bt_vendor_answer bt_vendor_answers[] = {
++{ 0xfc48,   -1,   3 },	/* _BCM_ReadRawRSSI */
++	{ 0xfc4d,   -1,  16 },	/* _BCM_ReadControllerRam */
++	{ 0xfc61,   -1,   3 },	/* _SRS_ReadRawRSSI */
++	{ 0xfce2, 0x05,   1 },	/* _BCM_OlympicReadWBSSupport */
++	{ 0xfce2, 0x0a,   1 },	/* _BCM_OlympicReadLESettings */
++	{ 0xfce2, 0x0d,   8 },	/* _BCM_OlympicReadProfilingStats */
++	{ 0xfce2, 0x13,  16 },	/* _BCM_OlympicCountryCodeSel */
++	{ 0xfce2, 0x15,  16 },	/* _BCM_OlympicAntennaPreference */
++	{ 0xfce2, 0x2c,  16 },	/* _BCM_OlympicSetExtendedScanLimits */
++	{ 0xfce2, 0x2d,   4 },	/* _BCM_OlympicGetExtendedAdvNumDropped */
++	{ 0xfce2, 0x2e,  16 },	/* _BCM_OlympicSetExtendedAdvLimits */
++	{ 0xfce2, 0x2f,  16 },	/* _BCM_OlympicSetExtendedAdvPhyOptions */
++	{ 0xfce2, 0x31,  16 },	/* _BCM_OlympicSetExtendedScanBuffers */
++	{ 0xfce2, 0x36,  16 },	/* _BCM_OlympicRetainDuplicatesOnLeScanStart */
++	{ 0xfce2, 0x39,  16 },	/* _BCM_OlympicSetHIDLatencyStats */
++	{ 0xfce2, 0x3d,  16 },	/* _BCM_OlympicCountryCodeSelMultiBand */
++	{ 0xfce2, 0x40,  16 },	/* _BCM_OlympicSetLMPHalt */
++	{ 0xfce2, 0x42,  16 },	/* _BCM_OlympicDisableDiagDebugEventWakeUpAP */
++	{ 0xfce2, 0x48,  16 },	/* _BCM_EnableEnhancedRSSIStats */
++	{ 0xfce2, 0x49,   6 },	/* _BCM_QueryClassicConnectionMode */
++	{ 0xfce9, 0x0c,   2 },	/* _BCM_LEMetaTrackSensor */
++	{ 0xfce9, 0x10,   2 },	/* _BCM_LEMetaMatchingRulesBatched */
++	{ 0xfce9, 0x11,   2 },	/* _BCM_LEMetaConfigMatchingAddressListBatched */
++	{ 0xfce9, 0x12,   2 },	/* _BCM_LEMetaScanPCFBatched */
++	{ 0xfce9, 0x1c,   1 },	/* _BCM_LEMetaGetZoneCapacity */
++	{ 0xfce9, 0x38,   3 },	/* _BCM_LEMetaAdvMatchingRuleEnhancedV2 */
++	{ 0xfce9, 0x39,   2 },	/* _BCM_LEMetaAdvMatchingRuleStatus */
++	{ 0xfce9, 0x4b,   5 },	/* _BCM_LEMetaAddToFilterAcceptListWithOptionsPollStats */
++	{ 0xfce9, 0x4e,   2 },	/* _BCM_LEMetaTrackSensorV2 */
++	{ 0xfce9, 0x58,   2 },	/* _BCM_LEMetaTrackSensorV3 */
++	{ 0xfd21,   -1,  16 },	/* _BCM_AntennaDiversity */
++	{ 0xfd23, 0x0a,   1 },	/* _BCM_ReadLocalControllerCachedInfo */
++	{ 0xfd48,   -1,   1 },	/* _BCM_CreateMultipleAdvInstance */
++	{ 0xfd97,   -1,   1 },	/* _BCM_Load_MSFFile */
++	{ 0xfdd0, 0x01,   6 },	/* _SRS_ReadProprietaryRemoteFeatures */
++	{ 0xfdd0, 0x04,   4 },	/* _SRS_AdvBufReadCommand */
++	{ 0xfdd0, 0x06,   9 },	/* _SRS_LEAddDeviceAcceptListPollConnectionStats */
++	{ 0xfdd0, 0x0a, 141 },	/* _SRS_GetPowerStats */
++	{ 0xfdda,   -1,   4 },	/* _BCM_ProprietaryLocalFeaturesEventParser (BD_VSC_READ_PROP_LOCAL_FEATURES) */
++	{ 0xfdf0,   -1, 197 },	/* _BCM_OlympicReadEnhancedProfilingStats */
++	{ 0xfe07,   -1,  16 },	/* _BCM_ReadPowerCapState */
++	{ 0xfe08, 0x01,   3 },	/* _BCM_EpaGpioReadStatus */
++	{ 0xfe0a,   -1,   6 },	/* _BCM_ReadProprietaryRemoteFeatures */
++	{ 0xfe10,   -1,  16 },	/* _BCM_OlympicReadTransmitIpaEpaCounters */
++	{ 0xfe2c, 0x01,   1 },	/* _BCM_AdvBufConfig */
++	{ 0xfe2c, 0x02,   5 },	/* _BCM_AdvBufReadCommand */
++	{ 0xfe2c, 0x03,   1 },	/* _BCM_MatchTableConfig */
++	{ 0xfe2c, 0x04,   1 },	/* _BCM_MatchTableParams */
++	{ 0xfe2c, 0x05,   1 },	/* _BCM_MatchBufferConfig */
++	{ 0xfe2c, 0x06,   2 },	/* _BCM_MatchBufferRead */
++	{ 0xfe2c, 0x07,   1 },	/* _BCM_AdvBufMatchControl */
++	{ 0xfe2c, 0x0c,   1 },	/* _BCM_MatchTableExtFilterConfig */
++	{ 0xfe2c, 0x0d,   4 },	/* _BCM_AdvBufExtFilterConfig */
++	{ 0xfe2c, 0x0e,   1 },	/* _BCM_MatchTableExtFilterConfigV2 */
++	{ 0xfe3b,   -1, 212 },	/* _BCM_LEMetaGetLPCoreStatistics */
++	{ 0xfe5d,   -1,  12 },	/* _BCM_HRBReadEnhancedTransmitPowerLevel */
++	{ 0xfe61,   -1,   5 },	/* _BCM_GetEssentialPowerDatabaseEntries */
++	{ 0xfe64,   -1,  16 },	/* _BCM_EnhancedReadPowerCapState */
++	{ 0xfe6e,   -1,   4 },	/* _BCM_SCOBufferSizeControl */
++	{ 0xfe76,   -1,   8 },	/* _BCM_SPMICoexGetDebugCounters */
++	{ 0xfe76, 0x01,   8 },	/* _BCM_SPMICoexResetDebugCounters */
++	{ 0xfff2, 0x04,   2 },	/* _BCM_BTLEReadConnEventCounter */
++};
++
++/* The bytes after the status bluetoothd's parser reads in the answer to vendor command OP with first parameter SUB */
++static inline unsigned
++bt_vendor_answer_length(uint16_t op, int sub)
++{
++	unsigned any = 0;
++
++	for (unsigned i = 0; i < sizeof(bt_vendor_answers) / sizeof(bt_vendor_answers[0]); i++) {
++		if (bt_vendor_answers[i].opcode != op) {
++			continue;
++		}
++		if (bt_vendor_answers[i].sub == sub) {
++			return bt_vendor_answers[i].length;
++		}
++		if (bt_vendor_answers[i].sub == -1) {
++			any = bt_vendor_answers[i].length;
++		}
++	}
++	return any;
++}
++
++/*
++ * A command bluetoothd wrote: the answer it gets from the kernel instead of the controller, into EVENT, its length;
++ * 0: the command goes to the controller.
++ */
++static inline unsigned
++bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, unsigned room)
++{
++	uint16_t op = bt_opcode(c, n);
++
++	if (op == 0) {
++		return 0;
++	}
++	if ((op == 0x0c5a || op == 0x0c5b) && (quirks & BT_Q_ERRDATA)) {
++		/* Read (0x0c5a): status, then the mode, 0, reporting off -- which is what a controller without it does */
++		return bt_command_complete(event, room, op, op == 0x0c5a ? 1 : 0, 0);
++	}
++	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
++		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
++	}
++	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
++		return 0;
++	}
++	/*
++	 * A vendor command: done, with as many bytes after the status as bluetoothd's parser of its answer reads, zeros
++	 * (bt_vendor_answer_length). 0xfd1b (the factory calibration table) has its table's number first, as the MediaTek
++	 * port found (64 bytes, 0x51). (Write_BD_ADDR, 0xfc01, is among the status-only ones: the controller keeps the address
++	 * the NVM gave it, which is Darwin's.)
++	 */
++	{
++		uint8_t sub = n >= 5 ? c[4] : 0;
++
++		if (op == 0xfd1b) {
++			return bt_command_complete(event, room, op, 64, sub != 0 ? sub : 0x51);
++		}
++		/* (the answers of 0xfe2c, the advertising buffers and match tables, begin with the sub-command, which bluetoothd's
++		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed) */
++		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1), op == 0xfe2c ? sub : -1);
++	}
++}
++
++/*
++ * Scanning. bluetoothd takes this phone for an iPhone 11 and its controller for that iPhone's Broadcom chip (by the
++ * device type, MGIsDeviceOfType), and scans the way that chip does, through two vendor commands of its multi-core scan
++ * -- which a controller that is not Broadcom's would only be told were done, and would never scan. They are carried out
++ * as HCI's own extended scan, which the controller runs (bluetoothd's senders, bluetoothd+0xe9db8 and +0xeab04):
++ *   0xfe37 OlympicLESetScanParametersMultiCore: own address type, filter policy, PHYs (a mask of 1M, 2M, coded), two
++ *          bytes of the chip's cores, then for each PHY its scan type, interval and window (16 bits each) and a third
++ *          16-bit value for the other core  ->  0x2041 LE_Set_Extended_Scan_Parameters, the cores' bytes left out;
++ *   0xfe29 OlympicLESetScanEnable: a byte whose bit 0 enables, one, one that filters duplicates (0 or 1), two more,
++ *          then the duration and the period (16 bits each)  ->  0x2042 LE_Set_Extended_Scan_Enable.
++ * The controller's Command Complete of the HCI command goes back to bluetoothd as the vendor command's (bt_rewrite,
++ * with what bt_translate left in *ORIGINAL). Its advertising reports (LE Extended Advertising Report) bluetoothd's
++ * event mask lets through as they are.
++ */
++static inline unsigned
++bt_translate(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *out, unsigned room, uint16_t *original)
++{
++	uint16_t op = bt_opcode(c, n);
++
++	if (!(quirks & BT_Q_SCAN) || n < 4 || n != 4u + c[3]) {
++		return 0;
++	}
++	if (op == 0xfe37 && n >= 4 + 5) {
++		unsigned phys = c[6] & 7, count = (phys & 1) + ((phys >> 1) & 1) + ((phys >> 2) & 1), at = 9, length = 4;
++
++		if (count == 0 || n < 9 + 7 * count || room < 4 + 3 + 5 * count) {
++			return 0;
++		}
++		out[0] = BT_H4_COMMAND;
++		out[1] = 0x41;
++		out[2] = 0x20;
++		out[length++] = c[4];
++		out[length++] = c[5];
++		out[length++] = (uint8_t)phys;
++		for (unsigned i = 0; i < count; i++, at += 7) {
++			memcpy(out + length, c + at, 5);        /* type, interval, window */
++			length += 5;
++		}
++		out[3] = (uint8_t)(length - 4);
++		*original = op;
++		return length;
++	}
++	if (op == 0xfe29 && n >= 4 + 9 && room >= 4 + 6) {
++		uint8_t filter = c[6] ? 1 : 0;
++
++		out[0] = BT_H4_COMMAND;
++		out[1] = 0x42;
++		out[2] = 0x20;
++		out[3] = 6;
++		out[4] = c[4] & 1;
++		out[5] = filter;
++		out[6] = c[9];                          /* duration (bluetoothd writes it before the period) */
++		out[7] = c[10];
++		out[8] = c[11];                         /* period */
++		out[9] = c[12];
++		*original = op;
++		return 10;
++	}
++	return 0;
++}
++
++/* A Command Complete or Command Status of TRANSLATED (an HCI opcode bt_translate sent): given ORIGINAL's opcode */
++static inline bool
++bt_untranslate(uint8_t *p, unsigned n, uint16_t translated, uint16_t original)
++{
++	unsigned at;
++
++	if (n >= 6 && p[0] == BT_H4_EVENT && p[1] == 0x0e) {
++		at = 4;                                 /* credits, then the opcode */
++	} else if (n >= 7 && p[0] == BT_H4_EVENT && p[1] == 0x0f) {
++		at = 5;                                 /* status, credits, then the opcode */
++	} else {
++		return false;
++	}
++	if ((uint16_t)(p[at] | p[at + 1] << 8) != translated) {
++		return false;
++	}
++	p[at] = (uint8_t)original;
++	p[at + 1] = (uint8_t)(original >> 8);
++	return true;
++}
++
++/*
++ * A packet from the controller, changed in place for bluetoothd: its length after, 0 when it is not to be handed on.
++ */
++static inline unsigned
++bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
++{
++	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
++		return 0;
++	}
++	if (n >= 5 && p[0] == BT_H4_ACL && p[1] == 0xdc && p[2] == 0x2e && (quirks & BT_Q_DEBUG_LOG)) {
++		return 0;
++	}
++	/* Read Local Supported Commands (0x1002): 64 bytes of bits after the status */
++	if ((quirks & BT_Q_LE_COMMANDS) && n >= 7 + 64 && p[0] == BT_H4_EVENT && p[1] == 0x0e && p[2] >= 4 + 64 && p[4] == 0x02 &&
++	    p[5] == 0x10 && p[6] == 0) {
++		static const uint8_t le[4] = { 0xf7, 0xff, 0xff, 0x7f };        /* octets 25 to 28: the LE commands of 4.0 to 4.2 */
++
++		for (unsigned i = 0; i < 4; i++) {
++			p[7 + 25 + i] |= le[i];
++		}
++		p[7 + 24] |= 0x60;                      /* LE Read Buffer Size, LE Read Local Supported Features */
++		if (quirks & BT_Q_ERRDATA) {
++			p[7 + 18] |= 0x0c;              /* Read/Write Default Erroneous Data Reporting: answered by bt_answer_here() */
++		}
++	}
++	return n;
++}
++
++/*
++ * Advertising sets. At its start bluetoothd gives five of its advertising sets their random addresses (LE Set
++ * Advertising Set Random Address, 0x2035, handles 0, 1, 2, 4, 5) before any of them is made (LE Set Extended
++ * Advertising Parameters, 0x2036) -- which the Broadcom controller it takes this one for allows, and which Core 5.x
++ * (Vol 4 E 7.8.52) has a controller refuse: Unknown Advertising Identifier (0x42), from this one five times at every
++ * start (logs/172455-run.log in hakios-sm7325). Here such a refusal goes back as done, the address is kept, and the set
++ * is given it the moment it is made: the answer to its 0x2036 is held while 0x2035 goes to the controller again, then
++ * handed on, before bluetoothd can enable the set (it waits for that answer; this controller takes one command at a
++ * time, and bluetoothd sends one at a time, so the last 0x2035 and 0x2036 sent are the ones answered). A set removed
++ * (0x203c), all of them (0x203d) or the controller reset (0x0c03) has its kept address forgotten.
++ */
++#define BT_ADV_SETS             16u
++
++struct bt_adv {
++	uint8_t address[BT_ADV_SETS][6];        /* the address each set waits to be given */
++	uint32_t kept;                          /* a bit a set whose address waits */
++	uint8_t asked[6];                       /* the address of the last 0x2035 bluetoothd sent */
++	uint8_t asked_set, made_set;            /* the sets of the last 0x2035 and 0x2036 bluetoothd sent */
++	bool giving;                            /* a 0x2035 of ours is at the controller: its answer is not bluetoothd's */
++	uint32_t given;                         /* how many addresses were given late */
++};
++
++/* A command bluetoothd sent the controller, seen on its way */
++static inline void
++bt_adv_sent(struct bt_adv *a, const uint8_t *c, unsigned n)
++{
++	switch (bt_opcode(c, n)) {
++	case 0x2035:
++		if (n >= 4 + 7) {
++			a->asked_set = c[4];
++			memcpy(a->asked, c + 5, 6);
++		}
++		break;
++	case 0x2036:
++		if (n >= 4 + 1) {
++			a->made_set = c[4];
++		}
++		break;
++	case 0x203c:
++		if (n >= 4 + 1 && c[4] < BT_ADV_SETS) {
++			a->kept &= ~(1u << c[4]);
++		}
++		break;
++	case 0x203d:
++	case 0x0c03:
++		a->kept = 0;
++		break;
++	default:
++		break;
++	}
++}
++
++#define BT_ADV_PASS             0       /* hand the packet on (it may have been changed) */
++#define BT_ADV_HOLD             1       /* keep it back: the command made into COMMAND goes to the controller first */
++#define BT_ADV_RELEASE          2       /* the answer to that command: not handed on; what was kept back is, now */
++
++/* A packet from the controller: what is to be done with it; COMMAND (of ROOM) and *LENGTH the command to send for HOLD */
++static inline int
++bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsigned room, unsigned *length)
++{
++	uint16_t op;
++
++	if (n < 7 || p[0] != BT_H4_EVENT || p[1] != 0x0e) {
++		return BT_ADV_PASS;
++	}
++	op = (uint16_t)(p[4] | p[5] << 8);
++	if (op == 0x2035 && a->giving) {
++		a->giving = false;
++		return BT_ADV_RELEASE;
++	}
++	if (op == 0x2035 && p[6] == 0x42 && a->asked_set < BT_ADV_SETS) {
++		memcpy(a->address[a->asked_set], a->asked, 6);
++		a->kept |= 1u << a->asked_set;
++		p[6] = 0;
++		return BT_ADV_PASS;
++	}
++	if (op == 0x2036 && a->made_set < BT_ADV_SETS && (a->kept & (1u << a->made_set))) {
++		a->kept &= ~(1u << a->made_set);
++		if (p[6] != 0 || room < 4 + 7) {
++			return BT_ADV_PASS;     /* (not made: what it was asked waits no more either) */
++		}
++		command[0] = BT_H4_COMMAND;
++		command[1] = 0x35;
++		command[2] = 0x20;
++		command[3] = 7;
++		command[4] = a->made_set;
++		memcpy(command + 5, a->address[a->made_set], 6);
++		*length = 4 + 7;
++		a->giving = true;
++		a->given++;
++		return BT_ADV_HOLD;
++	}
++	return BT_ADV_PASS;
++}
++
++#endif /* BOARD_BT_HCI_H */
+diff --git a/bsd/dev/veux_bt_host.c b/bsd/dev/veux_bt_host.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_bt_host.c
+@@ -0,0 +1,862 @@
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * veux: taken from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/board/bt_host.c, Apple Public Source License 2.0,
++ * as this kernel), adapted to veux's kernel: say() is printf with "VEUX BT: ", no kern.hakios.bt_trace sysctl (the boot-arg bt_trace stays).
++ */
++/*
++ * Bluetooth: the side bluetoothd talks to, for a controller a driver of ours has brought up (include/board/bt.h).
++ *
++ * What bluetoothd opens, without BT_HCI_TRANSPORT in its environment (Darwin 27's as 16.7's):
++ *   - the IORegistry service "bluetooth" (iokit/Kernel/BoardBluetooth.cpp): the address, and transport-encoding 3,
++ *     "H4BC";
++ *   - for H4BC, the kernel control com.apple.uart.sk.bluetooth (PF_SYSTEM, SOCK_STREAM). On it: getsockopt
++ *     0x40105412 gives the UUID of a Skywalk channel, which it opens (os_channel_create) and through which the
++ *     packets go, whole H4 packets a slot each; then the UART's settings on the same socket, as if it were one
++ *     (TIOCGETA, cfmakeraw, a speed, TIOCSETA: kept and given back);
++ *   - /dev/btwake, /dev/btreset and /dev/btpoweroff, which it opens and writes to (nothing is behind them here).
++ * A thread of ours carries the packets: what bluetoothd writes, a whole H4 packet at a time, to the controller --
++ * or answered here instead (board/bt_hci.h: what a controller that is not Broadcom's or Apple's does not answer as
++ * bluetoothd wants) -- and what the controller says, as bluetoothd is to see it, into the channel.
++ *
++ * After HakiOS's MediaTek port (hakios-mt6768: redwood_btsk.c, redwood_mtkbt_skel.c) and the OnePlus Nord 2 port of
++ * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
++ *
++ * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
++ *
++ * The thread waits in the controller's receive -- on its UART's interrupt -- for as long as nothing comes from either
++ * side, and is woken (the controller's kick) when bluetoothd writes: no polling while Bluetooth is idle.
++ *
++ * A controller without kick (board/bt_uart.c) is looked at every 5 ms, as before.
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioctl.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/proc.h>
++#include <sys/random.h>
++#include <sys/systm.h>
++#include <sys/ttycom.h>
++#include <sys/uio.h>
++#include "veux_bt_host.h"
++#include <skywalk/os_skywalk_private.h>
++
++#include "veux_bt_hci.h"
++#include "veux_bt_queue.h"
++
++#define say(...) printf("VEUX BT: " __VA_ARGS__)
++
++static const struct board_bt_controller *controller;
++static uint32_t quirks = BT_Q_DEFAULT;
++static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
++static uint32_t said;           /* (how many have been) */
++
++static uint32_t trace_some;
++
++/* a packet's head in the log, while bt_trace lasts: > to the controller, < from it, = answered here, ~ sent in its place */
++static void
++trace_packet(char way, const uint8_t *p, unsigned n)
++{
++	char line[3 * 24 + 1];
++	unsigned at = 0;
++
++	if (said >= trace) {
++		return;
++	}
++	if (trace_some && n >= 4 && p[0] == BT_H4_EVENT && p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
++		return;
++	}
++	said++;
++	for (unsigned i = 0; i < n && i < 24; i++) {
++		at += (unsigned)snprintf(line + at, sizeof(line) - at, "%02x ", p[i]);
++	}
++	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
++}
++
++static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
++static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
++
++/* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
++ * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under bt_host_lock */
++static uint8_t tx_bytes[16384], rx_bytes[32768];
++static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
++static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
++static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
++
++/* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
++
++static nexus_controller_t pipe_controller;
++static uuid_t pipe_domain, pipe_provider, pipe_instance;
++static bool pipe_ready;
++static uintptr_t pipe_context;
++static kern_channel_ring_t tx_ring, rx_ring;
++static kern_pbufpool_t tx_pool, rx_pool;
++static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
++static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
++
++static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
++static void pipe_domain_fini(__unused kern_nexus_domain_provider_t d) { }
++
++static errno_t
++pipe_pre_connect(__unused kern_nexus_provider_t p, proc_t who, kern_nexus_t nexus, __unused nexus_port_t port, kern_channel_t channel,
++    void **context)
++{
++	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pool, &rx_pool);
++
++	*context = channel;
++	say("bt: the channel opened by pid %d (%d)\n", proc_pid(who), error);
++	/* (without its pools a TX packet could not be given back, nor an RX one made: the channel is refused) */
++	return error != 0 ? error : (tx_pool == NULL || rx_pool == NULL) ? ENOMEM : 0;
++}
++
++/* a channel opened: a session of bluetoothd's begins, with nothing of the last one's (what the controller said for it, the
++ * start of a packet it did not finish) */
++static errno_t
++pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++{
++	lck_mtx_lock(&bt_host_lock);
++	rx_ring_queue.head = rx_ring_queue.count = 0;
++	tx_line.count = 0;
++	channel_open = true;
++	lck_mtx_unlock(&bt_host_lock);
++	return 0;
++}
++static void pipe_pre_disconnect(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c) { }
++
++static void
++pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++{
++	lck_mtx_lock(&bt_host_lock);
++	channel_open = false;
++	lck_mtx_unlock(&bt_host_lock);
++	say("bt: the channel closed\n");
++}
++
++static errno_t
++pipe_ring_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c, kern_channel_ring_t ring,
++    boolean_t is_tx, void **context)
++{
++	lck_mtx_lock(&bt_host_lock);
++	if (is_tx) {
++		tx_ring = ring;
++	} else {
++		rx_ring = ring;
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	*context = ring;
++	return 0;
++}
++
++static void
++pipe_ring_fini(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring)
++{
++	lck_mtx_lock(&bt_host_lock);
++	if (ring == tx_ring) {
++		tx_ring = NULL;
++	} else if (ring == rx_ring) {
++		rx_ring = NULL;
++	}
++	lck_mtx_unlock(&bt_host_lock);
++}
++
++static errno_t
++pipe_slot_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r, channel_slot_t slot,
++    __unused uint32_t index, struct kern_slot_prop **properties, void **context)
++{
++	*properties = NULL;
++	*context = slot;
++	return 0;
++}
++
++static void pipe_slot_fini(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r,
++    __unused channel_slot_t s, __unused uint32_t index) { }
++
++/* bytes bluetoothd wrote into the line for the controller; false when there is no room for them (they are dropped) */
++static bool
++tx_put_locked(const uint8_t *bytes, size_t length)
++{
++	if (length > tx_line.size || !bt_line_put(&tx_line, bytes, (unsigned)length)) {
++		tx_dropped += (uint32_t)length;
++		return false;
++	}
++	return true;
++}
++
++/*
++ * What bluetoothd put into the channel's TX ring: into the line, its slots given back -- as far as the line has room. A
++ * packet it has no room for yet is left in its slot, and those after it, in their order: the channel is told once the
++ * line has drained (carry), and bluetoothd's next sync takes them. (One longer than the whole line could never go: it is
++ * dropped.) A command or an ACL packet thrown away instead would leave bluetoothd waiting for an answer, or for the
++ * credit of a packet, that never comes.
++ */
++static errno_t
++pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot = kern_channel_get_next_slot(ring, NULL, NULL), last = NULL;
++
++	while (slot != NULL) {
++		kern_packet_t packet = kern_channel_slot_get_packet(ring, slot);
++
++		if (packet != 0) {
++			kern_buflet_t buflet = kern_packet_get_next_buflet(packet, NULL);
++			uint8_t *base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
++			uint32_t length = base != NULL ? kern_buflet_get_data_length(buflet) : 0;
++			bool room = true;
++
++			if (length > 0) {
++				lck_mtx_lock(&bt_host_lock);
++				if (length <= tx_line.size && length > tx_line.size - tx_line.count) {
++					room = false;
++					tx_waiting = true;
++				} else {
++					(void)tx_put_locked(base + kern_buflet_get_data_offset(buflet), length);
++				}
++				lck_mtx_unlock(&bt_host_lock);
++			}
++			if (!room) {
++				break;
++			}
++			(void)kern_channel_slot_detach_packet(ring, slot, packet);
++			if (tx_pool != NULL) {
++				kern_pbufpool_free(tx_pool, packet);
++			}
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	(void)kern_channel_reclaim(ring);
++	if (last != NULL && controller != NULL && controller->kick != NULL) {
++		controller->kick();     /* (the thread, waiting for the controller, takes what came) */
++	}
++	return 0;
++}
++
++/* the packets for bluetoothd into the RX ring's free slots, a packet a slot */
++static errno_t
++pipe_sync_rx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring, __unused uint32_t flags)
++{
++	kern_channel_slot_t slot, last = NULL;
++
++	(void)kern_channel_reclaim(ring);
++	slot = kern_channel_get_next_slot(ring, NULL, NULL);
++	lck_mtx_lock(&bt_host_lock);
++	while (slot != NULL && rx_ring_queue.count > 0 && rx_pool != NULL) {
++		kern_packet_t packet = 0;
++		kern_buflet_t buflet;
++		uint8_t *base;
++		unsigned length = bt_ring_next(&rx_ring_queue);
++
++		if (length == 0) {
++			(void)bt_ring_take(&rx_ring_queue, NULL);      /* (cannot be: only whole packets are queued) */
++			break;
++		}
++		if (kern_pbufpool_alloc_nosleep(rx_pool, 1, &packet) != 0 || packet == 0) {
++			break;
++		}
++		buflet = kern_packet_get_next_buflet(packet, NULL);
++		base = buflet != NULL ? kern_buflet_get_data_address(buflet) : NULL;
++		if (base == NULL || kern_buflet_get_data_limit(buflet) < length) {
++			kern_pbufpool_free(rx_pool, packet);
++			(void)bt_ring_take(&rx_ring_queue, NULL);      /* (one that does not fit a slot: dropped) */
++			rx_dropped++;
++			continue;
++		}
++		(void)bt_ring_take(&rx_ring_queue, base);
++		(void)kern_buflet_set_data_offset(buflet, 0);
++		(void)kern_buflet_set_data_length(buflet, (uint16_t)length);
++		(void)kern_packet_finalize(packet);
++		if (kern_channel_slot_attach_packet(ring, slot, packet) != 0) {
++			kern_pbufpool_free(rx_pool, packet);
++			break;
++		}
++		last = slot;
++		slot = kern_channel_get_next_slot(ring, slot, NULL);
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	if (last != NULL) {
++		kern_channel_advance_slot(ring, last);
++	}
++	return 0;
++}
++
++/*
++ * A whole packet for bluetoothd: queued while it has the channel (else dropped: a session that has not begun is not to
++ * get it), and the channel told. Told under the lock: pipe_ring_fini takes it before the ring goes away, so the ring is
++ * not one a closing channel has freed; and telling only wakes whoever waits on the channel (na_notify), never coming
++ * back into pipe_sync_rx.
++ */
++static void
++deliver(const uint8_t *packet, unsigned length)
++{
++	lck_mtx_lock(&bt_host_lock);
++	if (!channel_open || !bt_ring_put(&rx_ring_queue, packet, length)) {
++		rx_dropped++;
++	} else if (rx_ring != NULL) {
++		(void)kern_channel_notify(rx_ring, 0);
++	}
++	lck_mtx_unlock(&bt_host_lock);
++}
++
++/* what pipe_make made, taken away again, the last first (what it did not get to is null) */
++static void
++pipe_unmake(void)
++{
++	lck_mtx_lock(&bt_host_lock);
++	pipe_ready = false;
++	lck_mtx_unlock(&bt_host_lock);
++	if (pipe_controller != NULL) {
++		if (!uuid_is_null(pipe_instance)) {
++			(void)kern_nexus_controller_free_provider_instance(pipe_controller, pipe_instance);
++			uuid_clear(pipe_instance);
++		}
++		if (!uuid_is_null(pipe_provider)) {
++			(void)kern_nexus_controller_deregister_provider(pipe_controller, pipe_provider);
++			uuid_clear(pipe_provider);
++		}
++		kern_nexus_controller_destroy(pipe_controller);
++		pipe_controller = NULL;
++	}
++	if (!uuid_is_null(pipe_domain)) {
++		(void)kern_nexus_deregister_domain_provider(pipe_domain);
++		uuid_clear(pipe_domain);
++	}
++}
++
++static int
++pipe_make(void)
++{
++	nexus_attr_t attributes = NULL;
++	errno_t error;
++	struct kern_nexus_domain_provider_init domain = {
++		.nxdpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION, .nxdpi_flags = 0,
++		.nxdpi_init = pipe_domain_init, .nxdpi_fini = pipe_domain_fini,
++	};
++	struct kern_nexus_provider_init provider = {
++		.nxpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION, .nxpi_flags = NXPIF_VIRTUAL_DEVICE,
++		.nxpi_pre_connect = pipe_pre_connect, .nxpi_connected = pipe_connected, .nxpi_pre_disconnect = pipe_pre_disconnect,
++		.nxpi_disconnected = pipe_disconnected, .nxpi_ring_init = pipe_ring_init, .nxpi_ring_fini = pipe_ring_fini,
++		.nxpi_slot_init = pipe_slot_init, .nxpi_slot_fini = pipe_slot_fini, .nxpi_sync_tx = pipe_sync_tx,
++		.nxpi_sync_rx = pipe_sync_rx, .nxpi_tx_doorbell = NULL,
++	};
++	struct kern_nexus_init instance = { .nxi_version = KERN_NEXUS_CURRENT_VERSION, .nxi_flags = 0 };
++
++	read_random(&pipe_context, sizeof(pipe_context));
++	if ((error = kern_nexus_register_domain_provider(NEXUS_TYPE_KERNEL_PIPE, (const uint8_t *)"board_bt", &domain, sizeof(domain),
++	    &pipe_domain)) != 0 || (error = kern_nexus_controller_create(&pipe_controller)) != 0 ||
++	    (error = kern_nexus_attr_create(&attributes)) != 0) {
++		say("bt: the Skywalk pipe cannot be made (%d)\n", error);
++		pipe_unmake();
++		return error;
++	}
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_RINGS, 1);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_SLOTS, 64);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_SLOTS, 128);
++	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_SLOT_BUF_SIZE, 2048);
++	error = kern_nexus_controller_register_provider(pipe_controller, pipe_domain, (const uint8_t *)"com.apple.nexus.board_bt",
++	    &provider, sizeof(provider), attributes, &pipe_provider);
++	kern_nexus_attr_destroy(attributes);
++	if (error == 0) {
++		error = kern_nexus_controller_alloc_provider_instance(pipe_controller, pipe_provider, (const void *)pipe_context, NULL,
++		    &pipe_instance, &instance);
++	}
++	if (error != 0) {
++		say("bt: the Skywalk pipe cannot be made (%d)\n", error);
++		pipe_unmake();
++		return error;
++	}
++	lck_mtx_lock(&bt_host_lock);
++	pipe_ready = true;
++	lck_mtx_unlock(&bt_host_lock);
++	return 0;
++}
++
++/* ---- the kernel control ------------------------------------------------------------------------------------ */
++
++/* struct termios of an arm64 program: its flags and speeds 64 bits each, 20 control characters */
++struct program_termios {
++	uint64_t c_iflag, c_oflag, c_cflag, c_lflag;
++	uint8_t c_cc[20];
++	uint8_t padding[4];
++	uint64_t c_ispeed, c_ospeed;
++};
++_Static_assert(sizeof(struct program_termios) == 72, "an arm64 program's termios");
++
++#define OPTION_CHANNEL_UUID     0x40105412u     /* getsockopt: the Skywalk channel's UUID */
++#define OPTION_TIOCGETA         0x40487413u
++#define OPTION_TIOCSETA         0x80487414u
++#define OPTION_TIOCSETAW        0x80487415u
++#define OPTION_TIOCSETAF        0x80487416u
++
++static struct program_termios termios = { .c_cflag = CS8 | CREAD | CLOCAL, .c_ispeed = 3000000, .c_ospeed = 3000000 };
++static kern_ctl_ref control;
++
++/*
++ * One socket at a time, the unit of the one connected (under bt_host_lock): there is one line, one UART's settings, and a
++ * second socket's connect would have emptied the line under the first one's half-written packet, its writes run into
++ * the first one's, its settings taken for the UART's. Another is refused while one is connected (EBUSY), and what is
++ * not the connected one's is refused too.
++ */
++static bool client_connected;
++static u_int32_t client_unit;
++
++/* (under bt_host_lock) */
++static bool
++is_client_locked(u_int32_t unit)
++{
++	return client_connected && client_unit == unit;
++}
++
++static errno_t
++control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused void **context)
++{
++	char name[32] = "";
++	u_int32_t had = 0;
++	bool busy;
++
++	lck_mtx_lock(&bt_host_lock);
++	if (!(busy = client_connected)) {
++		client_connected = true;
++		client_unit = address->sc_unit;
++		tx_line.count = 0;              /* (nothing of a socket before this one's) */
++	} else {
++		had = client_unit;
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	proc_selfname(name, sizeof(name));
++	if (busy) {
++		say("bt: com.apple.uart.sk.bluetooth: %s (pid %d, unit %u) refused: unit %u has it\n", name, proc_selfpid(),
++		    address->sc_unit, had);
++		return EBUSY;
++	}
++	say("bt: com.apple.uart.sk.bluetooth connected by %s (pid %d, unit %u)\n", name, proc_selfpid(), address->sc_unit);
++	return 0;
++}
++
++/* (also called for a socket whose connect was refused, with its own unit: the connected one is let go only by its own) */
++static errno_t
++control_disconnect(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context)
++{
++	bool was;
++
++	lck_mtx_lock(&bt_host_lock);
++	if ((was = is_client_locked(unit))) {
++		client_connected = false;
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	if (was) {
++		say("bt: com.apple.uart.sk.bluetooth unit %u disconnected (%u sent, %u received, %u answered here)\n", unit, sent,
++		    received, answered_here);
++	}
++	return 0;
++}
++
++/* (written to the socket itself: the same as into the channel) -- all of a write or none of it: the start of a packet
++ * left in the line would have the next one's bytes taken for the rest of it */
++static errno_t
++control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mbuf_t m, __unused int flags)
++{
++	errno_t error = 0;
++	size_t total = 0;
++
++	for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
++		total += mbuf_len(part);
++	}
++	lck_mtx_lock(&bt_host_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++	} else if (total > tx_line.size - tx_line.count) {
++		tx_dropped += (uint32_t)total;
++		error = ENOBUFS;
++	} else {
++		for (mbuf_t part = m; part != NULL; part = mbuf_next(part)) {
++			(void)bt_line_put(&tx_line, mbuf_data(part), (unsigned)mbuf_len(part));
++		}
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	mbuf_freem(m);
++	if (error == 0 && controller != NULL && controller->kick != NULL) {
++		controller->kick();
++	}
++	return error;
++}
++
++static errno_t
++control_setopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, int option, void *data, size_t length)
++{
++	uint32_t o = (uint32_t)option;
++	errno_t error = 0;
++
++	lck_mtx_lock(&bt_host_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++	} else if ((o == OPTION_TIOCSETA || o == OPTION_TIOCSETAW || o == OPTION_TIOCSETAF) && data != NULL &&
++	    length == sizeof(termios)) {
++		memcpy(&termios, data, sizeof(termios));        /* (kept, and given back by TIOCGETA) */
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	return error;
++}
++
++static errno_t
++control_getopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, int option, void *data, size_t *length)
++{
++	uint32_t o = (uint32_t)option;
++	errno_t error = 0;
++
++	lck_mtx_lock(&bt_host_lock);
++	if (!is_client_locked(unit)) {
++		error = ENOTCONN;
++		*length = 0;
++	} else if (o == OPTION_CHANNEL_UUID && data != NULL && *length >= sizeof(uuid_t) && pipe_ready) {
++		memcpy(data, pipe_instance, sizeof(uuid_t));
++		*length = sizeof(uuid_t);
++	} else if (o == OPTION_TIOCGETA && data != NULL && *length >= sizeof(termios)) {
++		memcpy(data, &termios, sizeof(termios));
++		*length = sizeof(termios);
++	} else {
++		*length = 0;
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	return error;
++}
++
++static int
++control_register(void)
++{
++	struct kern_ctl_reg reg;
++	errno_t error;
++
++	bzero(&reg, sizeof(reg));
++	strlcpy(reg.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	reg.ctl_sendsize = 65536;
++	reg.ctl_recvsize = 65536;
++	reg.ctl_connect = control_connect;
++	reg.ctl_disconnect = control_disconnect;
++	reg.ctl_send = control_send;
++	reg.ctl_setopt = control_setopt;
++	reg.ctl_getopt = control_getopt;
++	if ((error = ctl_register(&reg, &control)) != 0) {
++		say("bt: the kernel control com.apple.uart.sk.bluetooth cannot be registered (%d)\n", error);
++		control = NULL;
++	}
++	return error;
++}
++
++/* ---- /dev/btwake, /dev/btreset, /dev/btpoweroff: opened and written to by bluetoothd; nothing behind them --------- */
++
++static int node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++static int node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return 0; }
++static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
++
++/* what bluetoothd writes is taken, and nothing done with it -- but said, the first times: what it asks of these nodes is
++ * for a phone's log to show (a reset, the power, the wake line), before anything is put behind them */
++static int
++node_write(dev_t dev, struct uio *uio, __unused int f)
++{
++	static unsigned said;
++	uint8_t bytes[8];
++	user_ssize_t length = uio_resid(uio);
++	int error = 0;
++
++	if (length > 0 && said < 40) {
++		size_t n = length < (user_ssize_t)sizeof(bytes) ? (size_t)length : sizeof(bytes);
++
++		if ((error = uiomove((caddr_t)bytes, (int)n, uio)) == 0) {
++			said++;
++			say("bt: bluetoothd wrote %lld bytes to /dev/%s, the first %02x (nothing is behind it)\n", (long long)length,
++			    minor(dev) < 3 ? node_names[minor(dev)] : "?", bytes[0]);
++		}
++	}
++	uio_setresid(uio, 0);
++	return error;
++}
++static int node_select(__unused dev_t d, __unused int w, __unused void *wql, __unused struct proc *p) { return 1; }
++
++static int
++node_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (command) {
++	case TIOCGETA: {
++		struct termios *t = (struct termios *)(void *)data;
++
++		bzero(t, sizeof(*t));
++		t->c_cflag = CS8 | CREAD | CLOCAL | HUPCL;
++		t->c_ispeed = t->c_ospeed = 3000000;
++		return 0;
++	}
++	case TIOCSETA: case TIOCSETAW: case TIOCSETAF: case TIOCEXCL: case TIOCNXCL: case TIOCSDTR: case TIOCCDTR:
++	case TIOCMBIS: case TIOCMBIC: case TIOCMSET: case TIOCFLUSH: case TIOCSBRK: case TIOCCBRK: case TIOCDRAIN:
++	case FIONBIO: case FIOASYNC:
++		return 0;
++	case TIOCMGET:
++		*(int *)(void *)data = TIOCM_CTS | TIOCM_DSR | TIOCM_CAR | TIOCM_RTS | TIOCM_DTR;
++		return 0;
++	case FIONREAD:
++		*(int *)(void *)data = 0;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw node_cdevsw = {
++	.d_open = node_open, .d_close = node_close, .d_read = node_read, .d_write = node_write, .d_ioctl = node_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_select = node_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static int node_major = -1;
++static void *node_handles[3];
++
++static void
++nodes_remove(void)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		if (node_handles[i] != NULL) {
++			devfs_remove(node_handles[i]);
++			node_handles[i] = NULL;
++		}
++	}
++	if (node_major >= 0) {
++		(void)cdevsw_remove(node_major, &node_cdevsw);
++		node_major = -1;
++	}
++}
++
++static int
++nodes_make(void)
++{
++	if ((node_major = cdevsw_add(-1, &node_cdevsw)) < 0) {
++		say("bt: /dev/btwake and its fellows cannot be made\n");
++		return ENXIO;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		node_handles[i] = devfs_make_node(makedev(node_major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", node_names[i]);
++		if (node_handles[i] == NULL) {
++			say("bt: /dev/%s cannot be made\n", node_names[i]);
++			nodes_remove();
++			return ENXIO;
++		}
++	}
++	return 0;
++}
++
++/* ---- the thread that carries the packets --------------------------------------------------------------------- */
++
++static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300], translated[300];
++
++/* HCI commands sent in place of bluetoothd's vendor ones (bt_translate), whose answers go back under the vendor opcode */
++#define PENDING 4
++static struct { uint16_t sent, asked; } pending[PENDING];
++static uint32_t translations;
++
++/* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
++static struct bt_adv adv;
++static uint8_t adv_command[16], adv_held[64];
++static unsigned adv_held_length;
++
++static void
++carry(__unused void *parameter, __unused wait_result_t result)
++{
++	uint64_t said_at = 0;
++	uint32_t said_sent = 0, said_received = 0;
++
++	for (;;) {
++		int length;
++		uint64_t now = mach_absolute_time(), ns;
++
++		/* what has gone each way, now and then while it moves (every 10 s at most) */
++		absolutetime_to_nanoseconds(now - said_at, &ns);
++		if (ns >= 10 * NSEC_PER_SEC && (sent != said_sent || received != said_received)) {
++			say("bt: %u packets to the controller, %u from it, %u answered here; dropped %u bytes to it, %u packets from it; "
++			    "channel %s\n", sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? "open" : "closed");
++			said_at = now;
++			said_sent = sent;
++			said_received = received;
++		}
++
++		/* what bluetoothd wrote: whole packets, to the controller or answered here */
++		for (;;) {
++			unsigned have;
++			uint8_t first;
++			int n;
++
++			lck_mtx_lock(&bt_host_lock);
++			have = tx_line.count;
++			first = tx_bytes[0];
++			n = bt_line_take(&tx_line, to_controller, sizeof(to_controller), &tx_dropped);
++			if (n != 0 && tx_waiting && tx_ring != NULL) {
++				tx_waiting = false;             /* room again: bluetoothd is told, and its next sync takes what waits */
++				(void)kern_channel_notify(tx_ring, 0);
++			}
++			lck_mtx_unlock(&bt_host_lock);
++			if (n < 0) {
++				say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
++			}
++			if (n <= 0) {
++				break;
++			}
++			trace_packet('>', to_controller, (unsigned)n);
++			{
++				uint16_t asked = 0;
++				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
++
++				if (t > 0) {
++					unsigned slot = 0;
++
++					while (slot < PENDING && pending[slot].sent != 0) {
++						slot++;
++					}
++					if (slot == PENDING) {
++						slot = translations % PENDING;  /* (an answer never came: the oldest given up) */
++					}
++					pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
++					pending[slot].asked = asked;
++					if (translations++ < 4) {
++						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
++					}
++					trace_packet('~', translated, t);
++					if (controller->send(translated, t) == 0) {
++						sent++;
++					} else {
++						pending[slot].sent = 0;
++					}
++					continue;
++				}
++			}
++			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
++				answered_here++;
++				trace_packet('=', answer, (unsigned)length);
++				deliver(answer, (unsigned)length);
++			} else if (controller->send(to_controller, (unsigned)n) == 0) {
++				sent++;
++				if (quirks & BT_Q_ADV_ADDRESS) {
++					bt_adv_sent(&adv, to_controller, (unsigned)n);
++				}
++			} else {
++				lck_mtx_lock(&bt_host_lock);
++				tx_dropped += (unsigned)n;
++				lck_mtx_unlock(&bt_host_lock);
++			}
++		}
++		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
++		 * in a busy place has the controller send reports back to back, and a command to stop it would wait behind them.
++		 * The first is waited for up to a second -- the UART's interrupt, or bluetoothd's write (kick), ends the wait --
++		 * the rest not at all; 5 ms each with a controller that cannot be kicked (its receive is a poll) */
++		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller),
++		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
++		    k++) {
++			received++;
++			trace_packet('<', from_controller, (unsigned)length);
++			for (unsigned slot = 0; slot < PENDING; slot++) {
++				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
++				    pending[slot].asked)) {
++					pending[slot].sent = 0;
++					break;
++				}
++			}
++			if (quirks & BT_Q_ADV_ADDRESS) {
++				unsigned c = 0;
++				int what = bt_adv_answer(&adv, from_controller, (unsigned)length, adv_command, sizeof(adv_command), &c);
++
++				if (what == BT_ADV_HOLD && (unsigned)length <= sizeof(adv_held)) {
++					memcpy(adv_held, from_controller, (unsigned)length);
++					adv_held_length = (unsigned)length;
++					if (adv.given <= 8) {
++						say("bt: advertising set %u made: given the random address bluetoothd asked for before\n",
++						    adv_command[4]);
++					}
++					trace_packet('~', adv_command, c);
++					if (controller->send(adv_command, c) == 0) {
++						sent++;
++						continue;
++					}
++					adv.giving = false;     /* (not sent: bluetoothd has its answer now) */
++					adv_held_length = 0;
++				} else if (what == BT_ADV_HOLD) {
++					adv.giving = false;
++				} else if (what == BT_ADV_RELEASE) {
++					if (from_controller[6] != 0) {
++						say("bt: advertising set %u refused its address: status %#x\n", adv_command[4],
++						    from_controller[6]);
++					}
++					if (adv_held_length != 0) {
++						deliver(adv_held, adv_held_length);
++						adv_held_length = 0;
++					}
++					continue;
++				}
++			}
++			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
++				deliver(from_controller, (unsigned)length);
++			}
++		}
++	}
++}
++
++/*
++ * The Darwin side, made in the order bluetoothd comes to it backwards -- the nodes, the pipe, the kernel control, and
++ * the service it looks for last -- and, should a step fail, what the steps before it made taken away again: the
++ * controller's driver powers the controller down then, and bluetoothd is not to find a service with nothing behind it.
++ * (A second start, or one after a failed start, is refused or tried afresh.)
++ */
++int
++board_bt_start(const struct board_bt_controller *given)
++{
++	thread_t thread;
++	int error;
++
++	if (controller != NULL) {
++		return EBUSY;
++	}
++	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
++	PE_parse_boot_argn("bt_trace", &trace, sizeof(trace));
++	if ((error = nodes_make()) != 0) {
++		return error;
++	}
++	if ((error = pipe_make()) != 0) {
++		nodes_remove();
++		return error;
++	}
++	if ((error = control_register()) != 0) {
++		pipe_unmake();
++		nodes_remove();
++		return error;
++	}
++	if ((error = board_bt_publish()) != 0) {
++		(void)ctl_deregister(control);
++		control = NULL;
++		pipe_unmake();
++		nodes_remove();
++		return error;
++	}
++	controller = given;
++	if (kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
++		controller = NULL;
++		board_bt_unpublish();
++		(void)ctl_deregister(control);
++		control = NULL;
++		pipe_unmake();
++		nodes_remove();
++		return ENOMEM;
++	}
++	thread_deallocate(thread);
++	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
++	    "(bt_quirks=%#x)\n", controller->name, quirks);
++	return 0;
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_bt_host.h b/bsd/dev/veux_bt_host.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_bt_host.h
+@@ -0,0 +1,30 @@
++/*
++ * veux: the controller's side of the Bluetooth bridge (veux_bt_host.c, from HakiOS's include/board/bt.h, Apple Public
++ * Source License 2.0). veux_bt.c brings the WCN3990 up and hands it over with board_bt_start.
++ */
++#ifndef _VEUX_BT_HOST_H
++#define _VEUX_BT_HOST_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++struct board_bt_controller {
++	const char *name;
++	/* one whole H4 packet to the controller: 0, or an errno */
++	int (*send)(const uint8_t *h4, unsigned length);
++	/* one whole H4 packet from it, waiting WAIT_MS at most: its length; 0 when none came; < 0 when what came was dropped */
++	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
++	/* NULL: receive is a poll */
++	void (*kick)(void);
++};
++
++int board_bt_start(const struct board_bt_controller *controller);
++
++/* iokit/Kernel/arm/VeuxBluetooth.cpp: the service "bluetooth" */
++int board_bt_publish(void);
++void board_bt_unpublish(void);
++
++/* veux_bt.c: the controller's address, most significant byte first (false: none) */
++bool veux_bt_address(uint8_t address[6]);
++
++#endif
+diff --git a/bsd/dev/veux_bt_queue.h b/bsd/dev/veux_bt_queue.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_bt_queue.h
+@@ -0,0 +1,112 @@
++/*
++ * veux: taken from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/board/bt_queue.h, Apple Public Source License 2.0,
++ * as this kernel), adapted to veux's kernel: the include of bt_hci.h renamed.
++ */
++/*
++ * Bluetooth: the two queues between bluetoothd and the controller (board/bt_host.c), as data alone -- no locks, no
++ * hardware -- so that a test runs them on a host (workbench/bt_queue_test.c). The caller holds its lock around each.
++ *
++ *   a line   what bluetoothd wrote, bytes in the order they came, whole H4 packets taken from its front (and a
++ *            run that cannot be a host's thrown away, board/bt_hci.h's bt_h4_from_host);
++ *   a ring   whole packets for bluetoothd, each put in whole or not at all, taken out whole in the order they came.
++ */
++#ifndef BOARD_BT_QUEUE_H
++#define BOARD_BT_QUEUE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "veux_bt_hci.h"
++
++struct bt_line {
++	uint8_t *bytes;
++	unsigned size, count;
++};
++
++/* N bytes at the line's end: false, and nothing of them put, when there is no room for all of them */
++static inline bool
++bt_line_put(struct bt_line *l, const uint8_t *bytes, unsigned n)
++{
++	if (n > l->size - l->count) {
++		return false;
++	}
++	memcpy(l->bytes + l->count, bytes, n);
++	l->count += n;
++	return true;
++}
++
++/*
++ * The whole packet at the line's front, taken into OUT (ROOM bytes): its length; 0 while none is whole; -1 when what is
++ * there cannot be a host's packets, or is a packet longer than ROOM -- the line is emptied, *DROPPED counts its bytes.
++ */
++static inline int
++bt_line_take(struct bt_line *l, uint8_t *out, unsigned room, uint32_t *dropped)
++{
++	int n = bt_h4_from_host(l->bytes, l->count, l->size);
++
++	if (n < 0 || (unsigned)n > room) {
++		*dropped += l->count;
++		l->count = 0;
++		return -1;
++	}
++	if (n == 0) {
++		return 0;
++	}
++	memcpy(out, l->bytes, (unsigned)n);
++	memmove(l->bytes, l->bytes + n, l->count - (unsigned)n);
++	l->count -= (unsigned)n;
++	return n;
++}
++
++struct bt_ring {
++	uint8_t *bytes;
++	unsigned size, head, count;
++};
++
++/* A whole packet of LENGTH bytes at the ring's end: false, and nothing of it put, when there is no room for all of it */
++static inline bool
++bt_ring_put(struct bt_ring *r, const uint8_t *packet, unsigned length)
++{
++	if (length == 0 || length > r->size - r->count) {
++		return false;
++	}
++	for (unsigned i = 0; i < length; i++) {
++		r->bytes[(r->head + r->count + i) % r->size] = packet[i];
++	}
++	r->count += length;
++	return true;
++}
++
++/* The length of the packet at the ring's front, 0 when it is empty (its header read across the ring's end) */
++static inline unsigned
++bt_ring_next(const struct bt_ring *r)
++{
++	uint8_t header[5];
++	unsigned have = r->count < 5 ? r->count : 5;
++
++	for (unsigned i = 0; i < have; i++) {
++		header[i] = r->bytes[(r->head + i) % r->size];
++	}
++	return bt_h4_length(header, have);
++}
++
++/* The packet at the ring's front, gone (copied into OUT unless it is NULL): its length, 0 when there was none */
++static inline unsigned
++bt_ring_take(struct bt_ring *r, uint8_t *out)
++{
++	unsigned length = bt_ring_next(r);
++
++	if (length == 0 || length > r->count) {
++		r->head = r->count = 0;         /* (cannot be: only whole packets are put; nothing is made of what is there) */
++		return 0;
++	}
++	for (unsigned i = 0; out != NULL && i < length; i++) {
++		out[i] = r->bytes[(r->head + i) % r->size];
++	}
++	r->head = (r->head + length) % r->size;
++	r->count -= length;
++	return length;
++}
++
++#endif /* BOARD_BT_QUEUE_H */
+diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
+@@ -0,0 +1,159 @@
++/*
++ * The IORegistry service bluetoothd finds a controller by: a service named "bluetooth" with local-mac-address,
++ * transport-encoding 3 ("H4BC": the kernel control com.apple.uart.sk.bluetooth and a Skywalk channel,
++ * bsd/dev/veux_bt_host.c) and transport-speed.
++ *
++ * veux: taken from HakiOS (github.com/oosexgang/hakios-xnu-kernel, drivers/iokit/BoardBluetooth.cpp, after the OnePlus
++ * Nord 2 port frxncyyy/ios-denniz, piece 0722; Apple Public Source License 2.0, as this kernel). Changed: the address
++ * is the WCN3990's own (bsd/dev/veux_bt.c, HCI_Read_BD_ADDR), not /chosen's, and it is never written to the log.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <libkern/c++/OSData.h>
++#include <sys/errno.h>
++
++extern "C" int board_bt_publish(void);
++extern "C" void board_bt_unpublish(void);
++extern "C" bool veux_bt_address(uint8_t address[6]);
++
++class VeuxBluetooth : public IOService
++{
++	OSDeclareDefaultStructors(VeuxBluetooth);
++};
++
++OSDefineMetaClassAndStructors(VeuxBluetooth, IOService);
++
++static VeuxBluetooth * published;
++
++extern "C" int veux_restart_named(const char *name);
++
++/*
++ * The address in /chosen (MobileGestalt's bluetooth) before launchd, from veux_bt_init: the controller runs only at
++ * about 87 s, after SpringBoard has asked MobileGestalt (and kept its answer). bsd/dev/veux_bt.c, bt_early_address.
++ */
++extern "C" void
++veux_bt_publish_early(const uint8_t address[6])
++{
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (chosen != NULL) {
++		chosen->setProperty("mac-address-bluetooth0", (void *)address, 6);
++		chosen->release();
++	}
++	IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/uart1/bluetooth", gIODTPlane);
++	if (node != NULL) {
++		node->setProperty("local-mac-address", (void *)address, 6);
++		node->release();
++	}
++}
++
++int
++board_bt_publish(void)
++{
++	VeuxBluetooth * made;
++	IOService * platform;
++	uint8_t address[6];
++	uint32_t encoding = 3, speed = 3000000;     /* (what bluetoothd asks for; the UART stays at its own speed) */
++
++	if (published != NULL) {
++		return 0;
++	}
++	if (!veux_bt_address(address)) {
++		IOLog("VEUX BT: no controller address: no service \"bluetooth\" (bluetoothd would leave)\n");
++		return ENXIO;
++	}
++	made = OSTypeAlloc(VeuxBluetooth);
++	if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
++		OSSafeReleaseNULL(made);
++		return ENOMEM;
++	}
++	made->setName("bluetooth");
++	made->setProperty("local-mac-address", address, sizeof(address));
++	/*
++	 * MobileGestalt's "bluetooth" capability is a Bluetooth address it can read: IODeviceTree:/chosen
++	 * mac-address-bluetooth0 first (iBoot puts it there on an iPhone), then a "bluetooth" node's
++	 * local-mac-address, then syscfg BMac. Without one it is false, and BluetoothManager (Settings' toggle) and
++	 * CoreBluetooth never ask bluetoothd. The controller's own address, put in the device tree here at boot
++	 * (never in a file: it is the phone's).
++	 */
++	bool already = false;   /* the same address put in /chosen at boot (veux_bt_publish_early): nobody to tell */
++	{
++		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++		if (chosen != NULL) {
++			OSData *had = OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0"));
++			already = had != NULL && had->getLength() == sizeof(address) &&
++			    memcmp(had->getBytesNoCopy(), address, sizeof(address)) == 0;
++			chosen->setProperty("mac-address-bluetooth0", address, sizeof(address));
++			chosen->release();
++		}
++		IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/uart1/bluetooth", gIODTPlane);
++		if (node != NULL) {
++			node->setProperty("local-mac-address", address, sizeof(address));
++			node->release();
++		}
++		/*
++		 * MobileGestaltHelper answers the bluetooth key for every process and keeps its first answer: asked
++		 * before the address was here (k73: 0 until it was restarted, then 1), it must ask again.
++		 */
++		int ended = already ? 0 : veux_restart_named("MobileGestaltHelper");
++		/*
++		 * SpringBoard asks too, before this (the address comes at about 87 s), and keeps its answer in the process: the
++		 * Control Center's Bluetooth stays dimmed and Settings says unavailable until it is restarted (k75, k79, by
++		 * hand). Once a boot, after the helper, so that the new SpringBoard asks a helper that knows.
++		 */
++		static bool springboard_done;
++		int sb = 0;
++		/* (even with the address published at boot, k83: SpringBoard also keeps whether bluetoothd had a controller
++		 * when it asked. Only a SpringBoard already running is restarted: none when the controller comes first.) */
++		if (!springboard_done) {
++			springboard_done = true;
++			sb = veux_restart_named("SpringBoard");
++		}
++		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth)%s; "
++		    "MobileGestaltHelper restarted: %d, SpringBoard restarted: %d\n", node != NULL ? " and arm-io/uart1/bluetooth" : "",
++		    already ? ", the same as at boot" : "", ended, sb);
++	}
++	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
++	made->setProperty("transport-speed", &speed, sizeof(speed));
++	/*
++	 * The rest of the iPhone X's own node (D22 device tree, arm-io/uart1/bluetooth), which bluetoothd reads before it
++	 * picks a controller: on k53 (11/12/2026) it read transport-encoding, then /product, and exited with status 1.
++	 * Device-tree style: strings with their NUL, numbers as 32-bit little-endian words. No calibration (syscfg) keys.
++	 */
++	{
++		static const char compat[] = "bluetooth,n88", dtype[] = "bluetooth";
++		uint32_t vendor = 0x5ac, product = 0x12a0, profiles = 0x2ffb, coex = 2;
++		made->setProperty("compatible", (void *)compat, sizeof(compat));
++		made->setProperty("device_type", (void *)dtype, sizeof(dtype));
++		made->setProperty("vendor-id", &vendor, sizeof(vendor));
++		made->setProperty("product-id", &product, sizeof(product));
++		made->setProperty("supported-profiles", &profiles, sizeof(profiles));
++		made->setProperty("coex", &coex, sizeof(coex));
++	}
++	if (!made->attach(platform)) {
++		made->release();
++		return ENXIO;
++	}
++	if (!made->start(platform)) {
++		made->detach(platform);
++		made->release();
++		return ENXIO;
++	}
++	made->registerService();
++	published = made;
++	IOLog("VEUX BT: service \"bluetooth\" registered (transport H4BC)\n");
++	return 0;
++}
++
++void
++board_bt_unpublish(void)
++{
++	if (published != NULL) {
++		published->terminate(kIOServiceSynchronous);
++		OSSafeReleaseNULL(published);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */

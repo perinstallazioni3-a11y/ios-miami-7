@@ -1,0 +1,954 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -153,6 +153,45 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX: daemons started by launchd write stdout/stderr to /dev/null, and
++ * pointing a launchd job at /dev/console stops it from launching at all
++ * (backboardd, v8 image). Instead, what the processes named in boot-arg
++ * veuxnull (comma separated; with veuxdebug=1 default "backboardd,SpringBoard") write to
++ * /dev/null goes to the console (and so to the persistent log) as
++ * "|name| text". veuxnull=- turns it off.
++ */
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
++static char veux_null_names[128];
++static int veux_null_parsed;
++
++static bool
++veux_null_tee(char *name, size_t len)
++{
++	if (!veux_null_parsed) {
++		if (!PE_parse_boot_argn("veuxnull", veux_null_names, sizeof(veux_null_names))) {
++			strlcpy(veux_null_names, veux_verbose() ? "backboardd,SpringBoard" : "-", sizeof(veux_null_names));
++		}
++		veux_null_parsed = 1;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	for (const char *t = veux_null_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++#endif
++
+ int
+ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ {
+@@ -216,6 +255,35 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 			if (rw == UIO_READ) {
+ 				return 0;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++			{
++				char name[32];
++				if (veux_null_tee(name, sizeof(name))) {
++					char buf[256];
++					c = MIN(uio_curriovlen(uio), sizeof(buf));
++					error = uiomove(buf, (int)c, uio);
++					if (error) {
++						break;
++					}
++					/* never a device address (bluetoothd prints its own) */
++					bool addr = false;
++					for (size_t k = 0; k + 7 <= c && !addr; k++) {
++						size_t m = 0;
++						while (m < 7 && (buf[k + m] | 0x20) == "address"[m]) {
++							m++;
++						}
++						addr = m == 7;
++					}
++					if (addr) {
++						printf("|%s| (a line about an address, not kept)\n", name);
++						continue;
++					}
++					printf("|%s| %.*s%s", name, (int)c, buf,
++					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					continue;
++				}
++			}
++#endif
+ 			c = uio_curriovlen(uio);
+ 
+ 			error = 0; /* Always succeeds, always consumes all input */
+diff --git a/bsd/dev/veux_sample.c b/bsd/dev/veux_sample.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_sample.c
+@@ -0,0 +1,149 @@
++/*
++ * VEUX process sampler: where is a daemon stuck?
++ *
++ * The phone has no debugger and daemons log nowhere readable. Every
++ * interval a kernel thread prints, for each process named in boot-arg
++ * veuxsample (comma separated; with veuxdebug=1 default "SpringBoard,backboardd"; "-" = off)
++ * and for each of its threads, the user pc/lr/sp and a frame-pointer
++ * backtrace as "SMP name[pid] tN pc ... lr ... bt ..." (header line with the
++ * shared region slide and the main binary's mach header, to symbolicate
++ * with tools/veux-crash.py). A thread blocked in a syscall shows the
++ * syscall stub in pc and its caller in lr/bt.
++ *
++ * First sample 90 s after start, then every 120 s, 40 samples at most.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/signalvar.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned int milliseconds);
++
++extern task_t proc_task(proc_t);
++extern int hz;
++extern void veux_sample_start(void);
++
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
++static char veux_sample_names[128];
++
++static bool
++veux_sample_wanted(const char *name)
++{
++	size_t n = strlen(name);
++	for (const char *t = veux_sample_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++extern void veux_sample_task(const char *name, int pid, task_t task);  /* osfmk/kern/exception.c */
++
++static int
++veux_sample_proc(proc_t p, __unused void *arg)
++{
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (veux_sample_wanted(name)) {
++		task_t task = proc_task(p);
++		if (task != TASK_NULL) {
++			veux_sample_task(name, proc_pid(p), task);
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static void
++veux_sample_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	if (!PE_parse_boot_argn("veuxsample", veux_sample_names, sizeof(veux_sample_names))) {
++		strlcpy(veux_sample_names, veux_verbose() ? "SpringBoard,backboardd" : "-", sizeof(veux_sample_names));
++	}
++	if (veux_sample_names[0] == '-') {
++		return;
++	}
++	(void)tsleep(&chan, PZERO, "veuxsmp", 90 * hz);
++	for (int i = 0; i < 40; i++) {
++		printf("SMP --- sample %d\n", i);
++		proc_iterate(PROC_ALLPROCLIST, veux_sample_proc, NULL, NULL, NULL);
++		(void)tsleep(&chan, PZERO, "veuxsmp", 120 * hz);
++	}
++}
++
++void
++veux_sample_start(void)
++{
++	thread_t thread;
++	if (kernel_thread_start(veux_sample_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++/*
++ * End every process named name (SIGKILL), for a daemon that answered from what it read at boot and must read it
++ * again: launchd starts it again when it is next asked. Returns how many.
++ */
++int veux_restart_named(const char *name);
++static int
++veux_restart_proc(proc_t p, void *arg)
++{
++	char n[32];
++	proc_name(proc_pid(p), n, sizeof(n));
++	if (strncmp(n, (const char *)((void **)arg)[0], MAXCOMLEN) == 0) {	/* (names may come cut to MAXCOMLEN) */
++		psignal(p, SIGKILL);
++		(*(int *)((void **)arg)[1])++;
++	}
++	return PROC_RETURNED;
++}
++
++int
++veux_restart_named(const char *name)
++{
++	int count = 0;
++	void *arg[2] = { (void *)(uintptr_t)name, &count };
++	proc_iterate(PROC_ALLPROCLIST, veux_restart_proc, arg, NULL, NULL);
++	return count;
++}
++
++/*
++ * backboardd ended on a signal: SpringBoard goes too, so the two start again together. SpringBoard registers its
++ * system-gesture touch streams with the backboardd it finds at start; when only backboardd starts again, the new one
++ * has none, and taps work but no edge gesture does (unlock, Control Center). k87, k91 with Metal: the first
++ * backboardd crashed early and SpringBoard stayed; after a later crash of both, the gestures worked. From a thread
++ * of its own, not from the exit path. veuxbbpair=0: off.
++ */
++static void
++veux_bb_pair_thread(void *arg __unused, wait_result_t w __unused)
++{
++	IOSleep(200);
++	int n = veux_restart_named("SpringBoard");
++	printf("VEUX: backboardd ended on a signal: SpringBoard restarted with it (%d)\n", n);
++}
++
++void veux_backboardd_signalled(void);
++void
++veux_backboardd_signalled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("veuxbbpair", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	thread_t thread;
++	if (on && kernel_thread_start(veux_bb_pair_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -34,6 +34,7 @@
+  */
+ #if CONFIG_COREDUMP
+ 
++#include <pexpert/arm64/board_config.h>
+ #include <mach/vm_param.h>
+ #include <mach/thread_status.h>
+ #include <sys/content_protection.h>
+@@ -116,7 +117,12 @@ kern_return_t thread_getstatus(thread_t act, int flavor,
+     thread_state_t tstate, mach_msg_type_number_t *count);
+ void task_act_iterate_wth_args(task_t, void (*)(thread_t, void *), void *);
+ 
+-#ifdef SECURE_KERNEL
++#if defined(SECURE_KERNEL) || defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX: off by default (sysctl kern.coredump=1 enables it). A crashing iOS
++ * daemon maps the whole shared region, so one core is gigabytes on the root
++ * volume and takes minutes on the phone's UFS.
++ */
+ __XNU_PRIVATE_EXTERN int do_coredump = 0;       /* default: don't dump cores */
+ #else
+ __XNU_PRIVATE_EXTERN int do_coredump = 1;       /* default: dump cores */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6984,6 +6984,9 @@ load_return_to_errno(load_return_t lrtn)
+ #include <mach/sync_policy.h>
+ #include <kern/clock.h>
+ #include <mach/kern_return.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++extern int veux_verbose(void);  /* osfmk/console/serial_console.c */
++#endif
+ 
+ /*
+  * execargs_alloc
+@@ -7411,9 +7414,19 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				error = EACCES;
+ 				goto done;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++			/* VEUX runs every iOS binary this way: one short line per exec. */
++			if (veux_verbose()) {
++				/* with the time since boot (xnu 0037): the boot's timeline, to see where boot time goes */
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("exec %s @%llu.%01llus\n", p->p_name, ns / NSEC_PER_SEC, (ns / (NSEC_PER_SEC / 10)) % 10);
++			}
++#else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+ 			    "boot-arg set to true\n", p->p_name);
++#endif
+ 		} else if (psa->psa_platform != PLATFORM_IOS) {
+ 			/* Simulator binary spawned with wrong platform */
+ 			signature_failure_reason = os_reason_create(OS_REASON_EXEC,
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1432,6 +1432,37 @@ __attribute__((noreturn))
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/*
++	 * VEUX: a process named in boot-arg veuxexitbt (comma separated) that calls exit() with a status other than 0
++	 * gets the crash reporter's lines (registers, frame-pointer backtrace, slide): which of its functions gave up.
++	 * For daemons that leave without a message (bluetoothd, k53/k55: status 1 after reading /product).
++	 */
++	if (uap->rval != 0) {
++		static char names[128];
++		static int parsed;
++		if (!parsed) {
++			if (!PE_parse_boot_argn("veuxexitbt", names, sizeof(names))) {
++				names[0] = 0;
++			}
++			parsed = 1;
++		}
++		size_t n = strlen(p->p_comm);
++		for (const char *t = names; *t && n > 0;) {
++			const char *end = strchr(t, ',');
++			size_t tl = end ? (size_t)(end - t) : strlen(t);
++			if (tl == n && strncmp(t, p->p_comm, n) == 0) {
++				extern void veux_crash_log(const char *, int, int, uint64_t, uint64_t);
++				veux_crash_log(p->p_comm, proc_getpid(p), 0, (uint64_t)(uint32_t)uap->rval, 0);
++				break;
++			}
++			if (!end) {
++				break;
++			}
++			t = end + 1;
++		}
++	}
++#endif
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+@@ -1884,6 +1915,20 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		subcode = ut->uu_subcode;
+ 		etype = ut->uu_exception;
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		if (p == current_proc()) {
++			extern void veux_crash_log(const char *, int, int, uint64_t, uint64_t);
++			veux_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
++			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
++			/* abort_with_payload messages (_objc_fatal, os_crash_fmt, ...) */
++			if (PROC_HAS_EXITREASON(p)) {
++				char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++				    desc != NULL ? desc : "(none)");
++			}
++		}
++#endif
+ 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
+ 		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {
+ 			etype = EXC_CRASH;
+@@ -2138,6 +2183,26 @@ proc_exit(proc_t p)
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX: the other half of the exec log (kern_exec.c): how each process ended. */
++	{
++		extern int veux_verbose(void);
++		extern void veux_backboardd_signalled(void);
++		if (WIFSIGNALED(exitval) && strncmp(p->p_comm, "backboardd", MAXCOMLEN) == 0) {
++			veux_backboardd_signalled();
++		}
++		if (veux_verbose()) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			unsigned long long sec = ns / NSEC_PER_SEC, ds = (ns / (NSEC_PER_SEC / 10)) % 10;
++			if (WIFSIGNALED(exitval)) {
++				printf("exit %s[%d] signal %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval), sec, ds);
++			} else {
++				printf("exit %s[%d] status %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval), sec, ds);
++			}
++		}
++	}
++#endif
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
+diff --git a/bsd/net/rtsock.c b/bsd/net/rtsock.c
+--- a/bsd/net/rtsock.c
++++ b/bsd/net/rtsock.c
+@@ -510,6 +510,25 @@ route_output(struct mbuf *m, struct socket *so)
+ 		SIN6(info.rti_info[RTAX_DST])->sin6_addr.s6_addr16[1] = 0;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX: which process changes IPv4 routes (network bring-up). */
++	if ((rtm->rtm_type == RTM_ADD || rtm->rtm_type == RTM_DELETE || rtm->rtm_type == RTM_CHANGE) &&
++	    info.rti_info[RTAX_DST] != NULL && info.rti_info[RTAX_DST]->sa_family == AF_INET) {
++		static int veux_rt_logged;
++		if (veux_rt_logged++ < 200) {
++			const uint8_t *d = (const uint8_t *)&SIN(info.rti_info[RTAX_DST])->sin_addr;
++			const uint8_t *g = (info.rti_info[RTAX_GATEWAY] != NULL &&
++			    info.rti_info[RTAX_GATEWAY]->sa_family == AF_INET) ?
++			    (const uint8_t *)&SIN(info.rti_info[RTAX_GATEWAY])->sin_addr : NULL;
++			char pname[20];
++			proc_selfname(pname, sizeof(pname));
++			printf("VEUX NET: %s route %s %u.%u.%u.%u gw %u.%u.%u.%u ifindex %u flags 0x%x\n", pname,
++			    rtm->rtm_type == RTM_ADD ? "add" : rtm->rtm_type == RTM_DELETE ? "delete" : "change",
++			    d[0], d[1], d[2], d[3], g ? g[0] : 0, g ? g[1] : 0, g ? g[2] : 0, g ? g[3] : 0,
++			    rtm->rtm_index, rtm->rtm_flags);
++		}
++	}
++#endif
+ 	switch (rtm->rtm_type) {
+ 	case RTM_ADD:
+ 		if (info.rti_info[RTAX_GATEWAY] == NULL) {
+diff --git a/bsd/netinet/in.c b/bsd/netinet/in.c
+--- a/bsd/netinet/in.c
++++ b/bsd/netinet/in.c
+@@ -1210,6 +1210,20 @@ in_control(struct socket *so, u_long cmd, caddr_t data, struct ifnet *ifp,
+ 	/* In case it's NULL, make sure it came from the kernel */
+ 	VERIFY(so != NULL || p == kernproc);
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX: which process sets IPv4 addresses on which interface. */
++	if ((cmd == SIOCAIFADDR || cmd == SIOCDIFADDR) && ifp != NULL) {
++		static int veux_in_logged;
++		if (veux_in_logged++ < 100) {
++			const uint8_t *a = (const uint8_t *)&((struct in_aliasreq *)(void *)data)->ifra_addr.sin_addr;
++			char pname[20];
++			proc_name(proc_pid(p), pname, sizeof(pname));
++			printf("VEUX NET: %s %s %s %u.%u.%u.%u\n", pname, if_name(ifp),
++			    cmd == SIOCAIFADDR ? "add address" : "delete address", a[0], a[1], a[2], a[3]);
++		}
++	}
++#endif
++
+ 	/*
+ 	 * ioctls which don't require ifp, but require socket.
+ 	 */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -136,6 +136,9 @@ do { \
+ extern "C" {
+ #include <mach/mach_traps.h>
+ #include <vm/vm_map.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++extern "C" int veux_verbose(void);  /* osfmk/console/serial_console.c */
++#endif
+ } /* extern "C" */
+ 
+ struct IOMachPortHashList;
+@@ -2599,7 +2602,74 @@ is_io_service_match_property_table_bin(
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
+-static kern_return_t
++static 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * VEUX IOKit trace: registry and matching calls made by the processes
++ * named in boot-arg veuxiolog (comma separated, default "backboardd,SpringBoard";
++ * "-" turns it off) are printed as "IOK name: ...", at most 400 lines per
++ * boot, to find out what a daemon looks for before it gives up.
++ */
++static char veux_iolog_names[128];
++static int veux_iolog_parsed;
++static uint32_t veux_iolog_lines;
++
++static bool
++veux_iolog(char *name, size_t len)
++{
++	if (!veux_iolog_parsed) {
++		if (!PE_parse_boot_argn("veuxiolog", veux_iolog_names, sizeof(veux_iolog_names))) {
++			strlcpy(veux_iolog_names, veux_verbose() ? "backboardd,SpringBoard" : "-",
++			    sizeof(veux_iolog_names));
++		}
++		veux_iolog_parsed = 1;
++	}
++	if (veux_iolog_lines >= 1500) {
++		return false;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	for (const char *t = veux_iolog_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			veux_iolog_lines++;
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++/* Compact XML of a matching dictionary, at most 240 characters. */
++static void
++veux_iolog_dict(const char *name, const char *what, OSObject *dict, const char *result)
++{
++	OSSerialize *ser = OSSerialize::withCapacity(256);
++	const char *text = "?";
++	if (ser != NULL && dict != NULL && dict->serialize(ser)) {
++		text = ser->text();
++	}
++	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
++	OSSafeReleaseNULL(ser);
++}
++
++/* A property read: which entry, which key, found or not. Never the value (it can be an address). */
++static void
++veux_iolog_prop(IORegistryEntry *entry, const char *key, OSObject *obj)
++{
++	char sname[32];
++	if (veux_iolog(sname, sizeof(sname))) {
++		IOLog("IOK %s: prop %s \"%.64s\" -> %s\n", sname, entry ? entry->getName() : "?", key,
++		    obj ? obj->getMetaClass()->getClassName() : "none");
++	}
++}
++#endif
++
++kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+ 	const char * matching,
+@@ -2619,7 +2689,23 @@ internal_io_service_get_matching_services(
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+-		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
++		OSIterator *found = IOService::getMatchingServices( dict );
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		char sname[32];
++		if (veux_iolog(sname, sizeof(sname))) {
++			unsigned int count = 0;
++			if (found != NULL) {
++				while (found->getNextObject() != NULL) {
++					count++;
++				}
++				found->reset();
++			}
++			char res[16];
++			snprintf(res, sizeof(res), "%u found", count);
++			veux_iolog_dict(sname, "matching", dict, res);
++		}
++#endif
++		*existing = IOUserIterator::withIterator(found);
+ 		kr = kIOReturnSuccess;
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+@@ -2704,6 +2790,13 @@ internal_io_service_get_matching_service(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		char sname[32];
++		if (veux_iolog(sname, sizeof(sname))) {
++			veux_iolog_dict(sname, "matching1", dict,
++			    *service ? (*service)->getMetaClass()->getClassName() : "none");
++		}
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -2807,6 +2900,14 @@ internal_io_service_add_notification(
+ 			continue;
+ 		}
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		{
++			char sname[32];
++			if (veux_iolog(sname, sizeof(sname))) {
++				veux_iolog_dict(sname, notification_type, dict, "notify");
++			}
++		}
++#endif
+ 
+ 		if ((sym == gIOPublishNotification)
+ 		    || (sym == gIOFirstPublishNotification)) {
+@@ -3274,6 +3375,15 @@ is_io_registry_entry_from_path(
+ 	}
+ 
+ 	entry = IORegistryEntry::fromPath( path );
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	{
++		char sname[32];
++		if (veux_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: path %.200s -> %s\n", sname, path,
++			    entry ? entry->getMetaClass()->getClassName() : "none");
++		}
++	}
++#endif
+ 
+ 	if (!entry && IOTaskRegistryCompatibility(current_task())) {
+ 		OSDictionary * matching;
+@@ -3563,6 +3673,9 @@ is_io_registry_entry_get_property_bytes(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNoResources;
+ 	}
+@@ -3631,6 +3744,9 @@ is_io_registry_entry_get_property(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3763,6 +3879,9 @@ is_io_registry_entry_get_properties_bin_buf(
+ 	void                 * editRef = NULL;
+ 
+ 	CHECK(IORegistryEntry, registry_entry, entry);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, "(all properties)", entry);
++#endif
+ 
+ #if CONFIG_MACF
+ 	GetPropertiesEditorRef ref;
+@@ -3903,6 +4022,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 			entry->removeProperty(sym);
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 
+ 	sym->release();
+ 	if (!obj) {
+@@ -4083,6 +4205,14 @@ is_io_registry_entry_get_child_iterator(
+ 
+ 	*iterator = IOUserIterator::withIterator(entry->getChildIterator(
+ 		    IORegistryEntry::getPlane( plane )));
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	{
++		char sname[32];
++		if (veux_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: children of %s in %.32s\n", sname, entry->getName(), plane);
++		}
++	}
++#endif
+ 
+ 	return kIOReturnSuccess;
+ }
+@@ -4298,6 +4428,15 @@ is_io_service_open_extended(
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		{
++			char sname[32];
++			if (veux_iolog(sname, sizeof(sname))) {
++				IOLog("IOK %s: open %s type %u -> 0x%x\n", sname,
++				    service->getMetaClass()->getClassName(), connect_type, res);
++			}
++		}
++#endif
+ 
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -820,6 +820,281 @@ exception_triage(
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <vm/vm_shared_region.h>
++#include <arm/thread.h>
++
++/*
++ * VEUX crash report on the console. The phone has no way to get crash
++ * logs off the device, and corpses stop after a few crashes, so print what
++ * symbolication needs: user registers, a frame-pointer backtrace, the
++ * shared cache slide (unslid = pc - slide) and the main binary's Mach-O
++ * header (offset = pc - mh). Called from proc_prepareexit on the exiting
++ * (crashing) thread.
++ */
++void veux_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
++static void veux_crash_strings(const char *name);
++
++/*
++ * The image an address is in, when it is not the shared cache's (whose offsets the slide gives) nor the main
++ * binary's: back from the address 16 KiB at a time to a Mach-O header (at most 64 MiB), then its LC_ID_DYLIB name
++ * (a dylib) or its first LC_LOAD_DYLINKER/none (a bundle: "bundle"). k87-k92: the first backboardd crashed early,
++ * every boot, in an image outside the shared cache at the same offsets; which one was not known.
++ */
++static void
++veux_crash_image(const char *name, const char *what, uint64_t addr, uint64_t slide)
++{
++	if (addr < 0x100000000ull || (slide != 0 && addr >= 0x180000000ull + slide && addr < 0x280000000ull + slide)) {
++		return;
++	}
++	uint64_t a = addr & ~0x3fffull;
++	for (int i = 0; i < 4096; i++, a -= 0x4000) {
++		uint32_t hdr[8];
++		if (copyin((user_addr_t)a, hdr, sizeof(hdr)) != 0) {
++			continue;
++		}
++		if (hdr[0] != 0xfeedfacf) {
++			continue;
++		}
++		uint32_t ncmds = hdr[4], filetype = hdr[3];
++		uint64_t lc = a + 32;
++		char id[96] = "";
++		uint8_t uuid[16] = {0};
++		for (uint32_t c = 0; c < ncmds && c < 256; c++) {
++			uint32_t cmd[2];
++			if (copyin((user_addr_t)lc, cmd, sizeof(cmd)) != 0 || cmd[1] < 8) {
++				break;
++			}
++			if (cmd[0] == 0xd /* LC_ID_DYLIB */) {
++				uint32_t off;
++				if (copyin((user_addr_t)(lc + 8), &off, sizeof(off)) == 0 && off < cmd[1]) {
++					size_t done = 0;
++					(void)copyinstr((user_addr_t)(lc + off), id, sizeof(id), &done);
++				}
++			}
++			if (cmd[0] == 0x1b /* LC_UUID */) {
++				(void)copyin((user_addr_t)(lc + 8), uuid, sizeof(uuid));
++			}
++			lc += cmd[1];
++		}
++		printf("CRASH %s %s 0x%llx is in the image at 0x%llx (+0x%llx), filetype %u, uuid "
++		    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X: %s\n", name, what, addr, a, addr - a,
++		    filetype, uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10],
++		    uuid[11], uuid[12], uuid[13], uuid[14], uuid[15], id[0] ? id : "(no id: a bundle or the main binary)");
++		return;
++	}
++	printf("CRASH %s %s 0x%llx: no Mach-O header within 64 MiB before it\n", name, what, addr);
++}
++
++void
++veux_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
++{
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	arm_saved_state_t *ss = find_user_regs(thread);
++	uint64_t slide = 0, mh = task->mach_header_vm_address;
++
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
++	    name, pid, sig, code, subcode, slide, mh);
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	uint64_t fp = get_saved_state_fp(ss);
++	printf("CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
++	    (uint64_t)saved_state64(ss)->far);
++
++	char line[200];
++	int n = snprintf(line, sizeof(line), "CRASH %s bt", name);
++	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("%s\n", line);
++	veux_crash_image(name, "pc", get_saved_state_pc(ss), slide);
++	veux_crash_image(name, "lr", get_saved_state_lr(ss), slide);
++
++	if (sig == 11 || sig == 10) {
++		/* Which mapping the faulting address is in, or which two it falls between. */
++		uint64_t far = (uint64_t)saved_state64(ss)->far;
++		vm_map_t map = current_map();
++		vm_map_entry_t entry;
++		vm_map_lock_read(map);
++		bool inside = vm_map_lookup_entry(map, (vm_map_offset_t)far, &entry);
++		for (int i = 0; i < 2 && entry != vm_map_to_entry(map); i++) {
++			printf("CRASH %s map%s 0x%llx-0x%llx prot %d/%d tag %d\n", name,
++			    inside && i == 0 ? " (far inside)" : (i == 0 ? " before far" : " after far"),
++			    (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, entry->protection,
++			    entry->max_protection, (int)VME_ALIAS(entry));
++			if (inside) {
++				break;
++			}
++			entry = entry->vme_next;
++		}
++		vm_map_unlock_read(map);
++	}
++	if (sig == 6 || sig == 5) {
++		veux_crash_strings(name);
++	}
++}
++
++/*
++ * VEUX: for a process named in boot-arg veuxscan (comma separated,
++ * default "backboardd,SpringBoard"; "-" = off) that dies with SIGABRT or
++ * SIGTRAP (BSAssert / NSAssert style failures) print the printable text runs
++ * (>= 24 characters, at least 2 spaces) found in its malloc heap as
++ * "STR text", at most 700 lines. An uncaught NSException's reason string
++ * is among them: the abort message only carries the exception's type.
++ */
++static void
++veux_crash_strings(const char *name)
++{
++	static char names[128];
++	char *buf;
++	vm_map_t map = current_map();
++	vm_map_offset_t addr = 0;
++	uint64_t scanned = 0;
++	int lines = 0;
++	char last[96] = "";
++
++	if (!PE_parse_boot_argn("veuxscan", names, sizeof(names))) {
++		strlcpy(names, "backboardd,SpringBoard", sizeof(names));
++	}
++	size_t n = strlen(name), found = 0;
++	for (const char *t = names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			found = 1;
++			break;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	if (!found) {
++		return;
++	}
++	buf = kalloc_data(65536, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	printf("STR scan of %s heap\n", name);
++	while (lines < 700 && scanned < (96ull << 20)) {
++		vm_map_size_t size = 0;
++		natural_t depth = 0;
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++
++		if (vm_map_region_recurse_64(map, &addr, &size, &depth,
++		    (vm_region_submap_info_64_t)&info, &count) != KERN_SUCCESS) {
++			break;
++		}
++		vm_map_offset_t base = addr;
++		addr += size;
++		if (info.is_submap || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
++		    (VM_PROT_READ | VM_PROT_WRITE) || info.user_tag < 1 || info.user_tag > 11) {
++			continue;
++		}
++		for (vm_map_offset_t off = 0; off < size && lines < 700; off += 65536) {
++			size_t len = (size - off) < 65536 ? (size_t)(size - off) : 65536;
++			if (copyin((user_addr_t)(base + off), buf, len) != 0) {
++				continue;
++			}
++			scanned += len;
++			size_t start = 0;
++			int spaces = 0;
++			for (size_t i = 0; i <= len; i++) {
++				bool ok = i < len && ((unsigned char)buf[i] >= 0x20 && (unsigned char)buf[i] < 0x7f);
++				if (ok) {
++					spaces += buf[i] == ' ';
++					continue;
++				}
++				size_t run = i - start;
++				if (run >= 24 && spaces >= 2) {
++					char text[160];
++					size_t m = run < sizeof(text) - 1 ? run : sizeof(text) - 1;
++					memcpy(text, buf + start, m);
++					text[m] = 0;
++					if (strncmp(text, last, sizeof(last) - 1) != 0) {
++						printf("STR %s\n", text);
++						lines++;
++						strlcpy(last, text, sizeof(last));
++					}
++				}
++				start = i + 1;
++				spaces = 0;
++			}
++		}
++	}
++	printf("STR done: %llu KiB scanned, %d strings\n", scanned >> 10, lines);
++	kfree_data(buf, 65536);
++}
++/*
++ * VEUX process sampler (bsd/dev/veux_sample.c): user pc/lr/sp and a frame
++ * pointer backtrace of every thread of a task, from the saved user state.
++ */
++void veux_sample_task(const char *name, int pid, task_t task);
++
++void
++veux_sample_task(const char *name, int pid, task_t task)
++{
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = 0;
++	int tn = 0;
++	thread_t thread;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		arm_saved_state_t *ss = find_user_regs(thread);
++		char line[400];
++		int n;
++		uint64_t fp;
++
++		if (ss == NULL || !is_saved_state64(ss)) {
++			continue;
++		}
++		fp = get_saved_state_fp(ss);
++		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
++		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++			uint64_t frame[2];
++			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++	}
++	task_unlock(task);
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t        exception,

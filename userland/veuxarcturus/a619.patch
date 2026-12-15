@@ -1,0 +1,531 @@
+diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
+index 66245078..ac7ad4bc 100644
+--- a/graphics/arcturus/include/arcturus-engine/a6xx.hpp
++++ b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
+@@ -27,14 +27,14 @@ namespace arcturus::engine::a6xx {
+ // From Mesa's src/freedreno/common/freedreno_devices.py: the entry for chip_id ...06030500 ("Adreno 7c+ Gen 3", every
+ // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
+ 
+-inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+-inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
++inline constexpr uint32_t kChipId = 0x06010900;   /* veux: Adreno 619 (Mesa a6xx gen1) */             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
++inline constexpr bool kHasLpac = false;   /* veux: gen1 */                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
+ inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
+ // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
+ // the blob allows 128 but 128 hangs this generation, so 127 it is (a longer shader is fetched past the preload).
+-inline constexpr uint32_t kInstrCacheSize = 127;             // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
+-inline constexpr uint32_t kFibersPerSp = 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
+-inline constexpr uint32_t kNumSpCores = 2;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
++inline constexpr uint32_t kInstrCacheSize = 64;   /* veux: a6xx_gen1.instr_cache_size */             // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
++inline constexpr uint32_t kFibersPerSp = 128 * 16;   /* veux: the 619 entry */       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
++inline constexpr uint32_t kNumSpCores = 1;   /* veux: num_ccu 1 */                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
+ inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
+ inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
+ inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
+@@ -1392,31 +1392,33 @@ struct RegWrite {
+ 
+ // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
+ // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
+-inline constexpr uint32_t kMagicPcPowerCntl = 1;                  // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
+-inline constexpr uint32_t kMagicTpl1DbgEcoCntl = 0x05008000;      // not-in-headers: freedreno_devices.h __info14 .magic.TPL1_DBG_ECO_CNTL (83918848)
+-inline constexpr uint32_t kMagicGrasDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.h __info14 .magic.GRAS_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicSpChickenBits = 0x00001400;       // not-in-headers: freedreno_devices.h __info14 .magic.SP_CHICKEN_BITS (5120)
+-inline constexpr uint32_t kMagicUcheClientPf = 0x00000084;        // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_CLIENT_PF (132)
++inline constexpr uint32_t kMagicPcPowerCntl = 0;   /* veux: 619 */                  // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
++inline constexpr uint32_t kMagicTpl1DbgEcoCntl = 0x00108000;   /* veux: 619 */      // not-in-headers: freedreno_devices.h __info14 .magic.TPL1_DBG_ECO_CNTL (83918848)
++inline constexpr uint32_t kMagicGrasDbgEcoCntl = 0x00000880;   /* veux: 619 */               // not-in-headers: freedreno_devices.h __info14 .magic.GRAS_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicSpChickenBits = 0x00000430;   /* veux: 619 */       // not-in-headers: freedreno_devices.h __info14 .magic.SP_CHICKEN_BITS (5120)
++inline constexpr uint32_t kMagicUcheClientPf = 0x00000004;   /* veux: 619 */        // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_CLIENT_PF (132)
+ inline constexpr uint32_t kMagicPcModeCntl = 0x1f;                // not-in-headers: freedreno_devices.h __info14 .magic.PC_MODE_CNTL (31)
+-inline constexpr uint32_t kMagicSpDbgEcoCntl = 0x00000006;        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicSpDbgEcoCntl = 0;   /* veux: 619 */        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
+ inline constexpr uint32_t kMagicRbDbgEcoCntl = 0x04100000;        // not-in-headers: freedreno_devices.h __info14 .magic.RB_DBG_ECO_CNTL (68157440)
+-inline constexpr uint32_t kMagicHlsqDbgEcoCntl = 0;               // not-in-headers: freedreno_devices.h __info14 .magic.HLSQ_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicRbUnknown8E01 = 0;                // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
+-inline constexpr uint32_t kMagicVpcDbgEcoCntl = 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
++inline constexpr uint32_t kMagicHlsqDbgEcoCntl = 0x00080000;   /* veux: 619 */               // not-in-headers: freedreno_devices.h __info14 .magic.HLSQ_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicRbUnknown8E01 = 0x00000001;   /* veux: 619 */                // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
++inline constexpr uint32_t kMagicVpcDbgEcoCntl = 0;   /* veux: 619 */       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
+ inline constexpr uint32_t kMagicUcheUnknown0E12 = 1;              // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_UNKNOWN_0E12
+ // and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on
+ inline constexpr bool kHasGmemFastClear = true;                   // not-in-headers: freedreno_devices.h __info14 .has_gmem_fast_clear
+ inline constexpr bool kConcurrentResolve = false;                 // not-in-headers: freedreno_devices.h __info14 has no .concurrent_resolve (false)
+ inline constexpr bool kHasEarlyPreamble = false;                  // not-in-headers: freedreno_devices.h __info14 has no .has_early_preamble (a6xx_gen4 leaves it off)
+-inline constexpr uint32_t kNumCcu = 2;                            // not-in-headers: freedreno_devices.h __info14 .num_ccu
++inline constexpr uint32_t kNumCcu = 1;   /* veux: 619 */                            // not-in-headers: freedreno_devices.h __info14 .num_ccu
+ inline constexpr uint32_t kSysmemPerCcuDepthCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_depth_cache_size (65536)
+ inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_color_cache_size (65536)
+ // tiled rendering: the on-chip memory and the tile grid (a6xx_gen4 / adreno_7c3 in freedreno_devices.py)
+ inline constexpr uint32_t kGmemBytes = 512 * 1024;                // not-in-headers: freedreno_devices.py adreno_7c3 gmem_size (Linux a6xx_gpu adreno_7c3 SZ_512K)
++inline constexpr uint32_t kGmemTexBase = 0x100000;   /* veux: GMEM in the TP's address space: Linux MSM_PARAM_GMEM_BASE answers 0 only for the A650/A740 families, 0x100000 for the other a6xx (the 619) */
++inline constexpr bool kHasTexFilterCubic = false;   /* veux: the TP's cubic filter is a6xx_gen4's (freedreno_devices.py has_tex_filter_cubic, the A650 on); the 619 is gen1, and the iPhone X's A11 has no bicubic either */
+ inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
+-inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
++inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 32;   /* veux: 619 */      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
+ inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;       // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_align_w/h (the event blit's granule)
+-inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1008;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
++inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1024;   /* veux: 619 */      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
+ // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
+ // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
+ inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
+@@ -4105,7 +4107,7 @@ constexpr uint32_t rbCcuCntlGmem() {
+     return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
+            A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
+ }
+-static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip computes for this chip");
++static_assert(rbCcuCntlGmem() == 0x3e400000, "the GMEM CCU layout turnip computes for this chip");   /* veux: one CCU, colour cache at 0x7c000 */
+ 
+ // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
+ // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
+diff --git a/graphics/arcturus/include/arcturus-engine/compute.hpp b/graphics/arcturus/include/arcturus-engine/compute.hpp
+index 94968766..d8930e95 100644
+--- a/graphics/arcturus/include/arcturus-engine/compute.hpp
++++ b/graphics/arcturus/include/arcturus-engine/compute.hpp
+@@ -110,7 +110,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
+ struct Options {
+     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
+     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
+-    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
++    bool hlsqCopies = false;   /* veux: the 619 has no LPAC */     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
+     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
+     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
+     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
+diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
+index 879680a7..efff24a6 100644
+--- a/graphics/arcturus/runtime/ArcturusEngineCA.m
++++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
+@@ -3009,7 +3009,8 @@ ca_prof_start(void)
+  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
+  * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithHakiosQueue:]).
+  */
+-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
++/* (veux) none by default: on iOS 16.7 the processes are named with boot-arg metal_procs= */
++#define HM_SHOWN        ""
+ 
+ /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
+ static bool
+@@ -3037,12 +3038,13 @@ hm_shown(const char *name)
+ 	if (name == NULL) {
+ 		return false;
+ 	}
+-	if (strcmp(name, "backboardd") == 0) {
+-		return true;
+-	}
+ 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+ 		args[0] = 0;
+ 	}
++	/* (veux) the window server only with boot-arg metal_ws=1: a device it cannot use ends backboardd, and the screen */
++	if (strcmp(name, "backboardd") == 0) {
++		return strstr(args, "metal_ws=1") != NULL;
++	}
+ 	if (strstr(args, "metal_all=1") != NULL) {
+ 		return true;
+ 	}
+@@ -3158,6 +3160,13 @@ hm_shared_cache_parent(const char *dir)
+ 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+ 		}
+ 	}
++	{
++		/* (veux) where this image is, to read the thread samples (veuxsample) of the process */
++		Dl_info di;
++		if (dladdr((const void *)&hm_print, &di) != 0) {
++			hm_print("veux: image %s at %p\n", di.dli_fname, di.dli_fbase);
++		}
++	}
+ 	hm_library_stand_ins();
+ 	ca_prof_start();
+ 	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
+@@ -3231,6 +3240,21 @@ hm_shared_cache_parent(const char *dir)
+ 	 * worse than none: it lets CoreAnimation choose the Metal road and abort on it.
+ 	 */
+ 	_gpu = arcturus_engine_open();
++	/* (veux) the window server starts before the kernel has the Adreno open to programs (the GPU's stages 11 and 12):
++	 * then the chip id reads 0 and the first queue fails with EIO, and backboardd ends on it, again and again (k79, 7
++	 * times). It waits here instead, up to 180 s, for the chip id. */
++	if (hm_window_server()) {
++		for (int waited = 0; (_gpu == NULL || arcturus_engine_gpu_id(_gpu) == 0) && waited < 180; waited++) {
++			if (waited == 0) {
++				hm_print("the GPU is not open to programs yet: the window server waits for it\n");
++			}
++			if (_gpu != NULL) {
++				arcturus_engine_close(_gpu);
++			}
++			sleep(1);
++			_gpu = arcturus_engine_open();
++		}
++	}
+ 	if (_gpu == NULL) {
+ 		hm_print("no device: %s\n", arcturus_engine_error());
+ 		[self release];
+@@ -3238,7 +3262,7 @@ hm_shared_cache_parent(const char *dir)
+ 	}
+ 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
+ 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
+-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
++	_name = [[NSString alloc] initWithFormat:@"Adreno 619 (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+ 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
+ 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
+ 	 * the object because the pointer is handed out for as long as the device lives. */
+@@ -8572,6 +8596,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		}
+ 	}
+ 	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
++	if (_commitSeq <= 10 || (_commitSeq & (_commitSeq - 1)) == 0) {
++		/* (veux) how many command buffers the process commits */
++		NSString *cl = [self label];
++		hm_print("veux: commit %llu \"%s\"\n", (unsigned long long)_commitSeq, cl != nil ? [cl UTF8String] : "");
++	}
+ 	if (_canaryCount != 0) [self hakiosCanaryCommit];
+ 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
+ 	for (ArcturusTexture *t in _turned) {
+@@ -8593,6 +8622,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		[self retain];
+ 		const double heldAt = hm_now();
+ 		const BOOL ownWait = !met;
++		{
++			/* (veux) the first command buffers held at their commit, and what for: the window server drew nothing on k79 */
++			static unsigned said;
++			const unsigned k = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
++			if (k <= 20 || (k & (k - 1)) == 0) {
++				NSString *cl = [self label];
++				char list[512] = "";
++				size_t used = 0;
++				for (NSArray *w in waits) {
++					id ev = [w objectAtIndex:0];
++					if (used < sizeof(list)) {
++						used += (size_t)snprintf(list + used, sizeof(list) - used, " %s@%p for %llu",
++						    class_getName(object_getClass(ev)), (void *)ev, [[w objectAtIndex:1] unsignedLongLongValue]);
++					}
++				}
++				hm_print("veux: commit %llu \"%s\" held (%u so): %s; waits:%s\n", (unsigned long long)_commitSeq,
++					 cl != nil ? [cl UTF8String] : "", k, ownWait ? "waiting itself" : "behind a held one", list);
++			}
++		}
+ 		[_queue hakiosDefer:^{
+ 			for (NSArray *w in waits) {
+ 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
+index d4074481..afb4d53d 100644
+--- a/graphics/arcturus/src/c_api.cpp
++++ b/graphics/arcturus/src/c_api.cpp
+@@ -288,7 +288,8 @@ static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
+ // (the first start: CoreAnimation's warm-up is 200 and more). The kernel draws it only while the boot logo is up.
+ namespace {
+ constexpr uint32_t kBootProgress = 0x7a;
+-Transport* gBootTransport;
++Transport* gBootTransport;     // the device's that opened it; cleared by arcturus_engine_close (under gBootLock)
++std::mutex gBootLock;
+ std::atomic<uint32_t> gBootDone;
+ uint32_t gBootExpected = 200;
+ 
+@@ -306,6 +307,9 @@ uint32_t stagesCached() {
+ }
+ 
+ void bootTick() {
++    // (veux) under gBootLock: the device that set gBootTransport can be closed (its Transport freed) while another
++    // compiles; before, every boot's first backboardd crashed here calling into the freed Transport (k87-k93).
++    std::lock_guard<std::mutex> lock(gBootLock);
+     Transport* t = gBootTransport;
+     const uint32_t done = ++gBootDone;
+     if (t == nullptr) return;
+@@ -320,6 +324,7 @@ void bootTick() {
+ }
+ 
+ void bootProgressFrom(Transport& t) {
++    std::lock_guard<std::mutex> lock(gBootLock);
+     const char* name = getprogname();
+     if (name == nullptr || strcmp(name, "backboardd") != 0 || gBootTransport != nullptr) return;
+     const uint32_t cached = stagesCached();
+@@ -327,6 +332,11 @@ void bootProgressFrom(Transport& t) {
+     gBootTransport = &t;
+     stageLookedUp = bootTick;
+ }
++
++void bootProgressForget(Transport& t) {
++    std::lock_guard<std::mutex> lock(gBootLock);
++    if (gBootTransport == &t) gBootTransport = nullptr;
++}
+ }  // namespace
+ #endif
+ #endif
+@@ -360,7 +370,14 @@ arcturus_engine_device* arcturus_engine_open(void) {
+ 
+ arcturus_engine_device* arcturus_engine_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
+ 
+-void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
++void arcturus_engine_close(arcturus_engine_device* d) {
++#ifdef __APPLE__
++#if TARGET_OS_IPHONE || defined(ARCTURUS_ENGINE_IOKIT)
++    if (d != nullptr && d->gpu != nullptr) bootProgressForget(d->gpu->transport());
++#endif
++#endif
++    delete d;
++}
+ 
+ uint64_t arcturus_engine_gpu_id(arcturus_engine_device* d) { return d->gpu->chipId(); }
+ 
+diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
+index 316d8d1f..242205d4 100644
+--- a/graphics/arcturus/src/command.cpp
++++ b/graphics/arcturus/src/command.cpp
+@@ -21,7 +21,10 @@ constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WR
+ // The most one CP_MEMCPY moves. On the phone (27 October) 125 000 words in one packet took 4.2 ms, and 4 Mi words (16 MB)
+ // in one packet hung the GPU ("no answer" from the kernel's driver, and the system after it). Cut into packets of this
+ // size, each waited for before the next, the same copy is a row of small ones.
+-constexpr uint32_t kMemcpyMax = 64 * 1024;
++// veux (A619, k57 11/12/2026): one packet of exactly 64 Ki words never finished, the CP busy with no fault; the
++// A619's firmware may take the size as 16 bits (64 Ki = 0). The kernel's CP_MEMCPY test (xnu patch 0050) tells; until
++// then 32 Ki words, which is under that limit either way.
++constexpr uint32_t kMemcpyMax = 32 * 1024;
+ }  // namespace
+ 
+ void appendStream(pm4::Stream& to, const pm4::Stream& from);   // render.cpp's: a pass of its own onto the buffer's stream
+@@ -805,8 +808,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
+ 
+ namespace {
+ // the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
+-constexpr uint32_t kSpCores = 2;
+-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
++constexpr uint32_t kSpCores = 1;               /* veux: the 619 */
++constexpr uint32_t kFibersPerSp = 128 * 16;
+ }  // namespace
+ 
+ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
+diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
+index b4d23835..8edaf607 100644
+--- a/graphics/arcturus/src/render.cpp
++++ b/graphics/arcturus/src/render.cpp
+@@ -271,7 +271,16 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
+             continue;
+         }
+         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
+-            return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
++            // (veux) nothing bound where the program may read constants: zeros, not a refused draw. Metal draws it
++            // (reading an unbound buffer is the program's business), and ir3 pushes ranges for reads it cannot prove
++            // dead -- Freeform's brushStrokeVertexShader reads buffer 1 only behind a branch, and every stroke was
++            // refused (k124-k126, 162 times).
++            if (r.sizeDwords == 0 || r.sizeDwords % 4 != 0 || r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
++                return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
++            }
++            PushedRange& z = nextSlot(r.offsetVec4, r.sizeDwords / 4, 0);
++            z.words.assign(r.sizeDwords, 0u);
++            continue;
+         }
+         const Binding& x = b.buffers[r.block];
+         if (x.offset % 4 != 0 || x.offset > x.buffer->length()) {
+@@ -728,7 +737,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
+                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
+                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
+                 d.dword[3] = 0;
+-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
++                d.dword[4] = kGmemTexBase + gmem->base[kt.fbTarget - 1u];   /* veux */
+                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+             }
+diff --git a/graphics/arcturus/src/texture.cpp b/graphics/arcturus/src/texture.cpp
+index 4fb6f473..70d0c5d7 100644
+--- a/graphics/arcturus/src/texture.cpp
++++ b/graphics/arcturus/src/texture.cpp
+@@ -1459,8 +1459,11 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
+     if (d.minFilter > 2 || d.magFilter > 2) {
+         return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
+     }
+-    // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+-    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
++    // bicubic is the TP's own cubic filter (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic; turnip's
++    // VK_FILTER_CUBIC_EXT, tu6_tex_filter): a chip without it refuses it rather than filter with what it has
++    if (!kHasTexFilterCubic && (d.minFilter == 2 || d.magFilter == 2)) {
++        return refuse(why, "a bicubic sampler: this GPU's texture unit has no cubic filter (the A650 on)");
++    }
+     auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
+     f.min = filter(d.minFilter);
+     f.mag = filter(d.magFilter);
+diff --git a/graphics/arcturus/tools/mesa/air/air_module.c b/graphics/arcturus/tools/mesa/air/air_module.c
+index b750eab2..17c70d4a 100644
+--- a/graphics/arcturus/tools/mesa/air/air_module.c
++++ b/graphics/arcturus/tools/mesa/air/air_module.c
+@@ -623,6 +623,18 @@ read_constants_block(struct reader *r)
+       case CST_CODE_INTEGER:
+          if (e.num_ops < 1)
+             return fail(r, "INTEGER constant without a value");
++         if (cur->kind == AIR_TYPE_VECTOR && cur->elem && cur->elem->kind == AIR_TYPE_INT) {
++            /* veux: llvm-as 23 writes a splat <N x iM> as one INTEGER record of the vector's type: as DATA, N copies */
++            if (!(c = new_constant(r, cur, AIR_CONST_DATA)))
++               return false;
++            c->data = rzalloc_array(r->m, uint64_t, MAX2(cur->count, 1));
++            if (!c->data)
++               return fail(r, "no memory for a splat of %u elements", (unsigned)cur->count);
++            c->num_elems = cur->count;
++            for (unsigned i = 0; i < cur->count; i++)
++               c->data[i] = truncate_to(cur->elem, (uint64_t)decode_signed(e.ops[0]));
++            break;
++         }
+          if (!(c = new_constant(r, cur, AIR_CONST_INT)))
+             return false;
+          c->u = truncate_to(cur, (uint64_t)decode_signed(e.ops[0]));
+@@ -632,6 +644,19 @@ read_constants_block(struct reader *r)
+       case CST_CODE_FLOAT:
+          if (e.num_ops < 1)
+             return fail(r, "FLOAT constant without a value");
++         if (cur->kind == AIR_TYPE_VECTOR && cur->elem && air_type_is_float(cur->elem)) {
++            /* veux: llvm-as 23 writes a splat <N x float> as one FLOAT record of the vector's type: as DATA (the
++             * elements' bit patterns, as a ConstantDataVector holds them), N copies */
++            if (!(c = new_constant(r, cur, AIR_CONST_DATA)))
++               return false;
++            c->data = rzalloc_array(r->m, uint64_t, MAX2(cur->count, 1));
++            if (!c->data)
++               return fail(r, "no memory for a splat of %u elements", (unsigned)cur->count);
++            c->num_elems = cur->count;
++            for (unsigned i = 0; i < cur->count; i++)
++               c->data[i] = e.ops[0];
++            break;
++         }
+          if (!air_type_is_float(cur))
+             return fail(r, "FLOAT constant of a non-float type");
+          if (!(c = new_constant(r, cur, AIR_CONST_FLOAT)))
+@@ -2181,6 +2206,7 @@ read_module_block(struct reader *r)
+       case MODULE_CODE_VSTOFFSET:
+       case MODULE_CODE_HASH:
+       case MODULE_CODE_GCNAME:
++      case 20: /* veux: MODULE_CODE_GUIDLIST, written by llvm-as 23: function GUIDs, nothing the compiler reads */
+          break;
+       default:
+          return fail(r, "unsupported module record %u", e.id);
+diff --git a/graphics/arcturus/tools/probe.cpp b/graphics/arcturus/tools/probe.cpp
+index c83fb56c..020c3eed 100644
+--- a/graphics/arcturus/tools/probe.cpp
++++ b/graphics/arcturus/tools/probe.cpp
+@@ -3098,7 +3098,12 @@ int main(int argc, char** argv) {
+             cubicDesc.minFilter = cubicDesc.magFilter = 2;
+             linearDesc.minFilter = linearDesc.magFilter = 1;
+             Sampler cubic, linear;
+-            if (flat == nullptr || step == nullptr || !flat->replace(0, 0, 4, 4, one, 16, &bwhy) || !step->replace(0, 0, 4, 4, halves, 16, &bwhy) ||
++            if (!a6xx::kHasTexFilterCubic) {
++                // a chip with no cubic filter refuses the sampler, by name
++                const bool made = makeSampler(cubicDesc, &cubic, &bwhy);
++                report(!made && bwhy.find("no cubic filter") != std::string::npos,
++                       "bicubic refused on a GPU with no cubic filter: " + (made ? std::string("ACCEPTED") : bwhy));
++            } else if (flat == nullptr || step == nullptr || !flat->replace(0, 0, 4, 4, one, 16, &bwhy) || !step->replace(0, 0, 4, 4, halves, 16, &bwhy) ||
+                 !makeSampler(cubicDesc, &cubic, &bwhy) || !makeSampler(linearDesc, &linear, &bwhy)) {
+                 report(false, "bicubic: textures and samplers: " + bwhy);
+             } else {
+@@ -3622,7 +3627,8 @@ int main(int argc, char** argv) {
+                         }
+                     }
+                 }
+-                // the refusal: a depth test with no depth attachment
++                // a depth test with no depth attachment: not run, as in Metal (render.cpp; VectorKit sets depth states on
++                // passes it gives no depth buffer), so the draw is taken and completes
+                 RenderPass rp;
+                 rp.color0 = t.get();
+                 Draw d = drawOf(0, 3);
+@@ -3631,8 +3637,12 @@ int main(int argc, char** argv) {
+                 vsb.buffers = {Binding{nearBuf.get(), 0}};
+                 auto cb = queue->commandBuffer();
+                 bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
+-                report(!accepted && cb->error().find("with no depth attachment") != std::string::npos,
+-                       "control, a depth test with no depth attachment: " + (accepted ? std::string("ACCEPTED") : "refused: " + cb->error()));
++                if (accepted) {
++                    cb->commit();
++                    cb->waitUntilCompleted();
++                }
++                report(accepted && completed(*cb), "a depth test with no depth attachment, not run (as in Metal): " +
++                                                       (accepted ? std::string("taken") + status(*cb, gpu) : "refused: " + cb->error()));
+             }
+         }
+         // 9n. indexed and instanced draws. (a) tri_attr's four corners as a TRISTRIP of 16-bit indices 0, 1, 2, 0xffff, 1,
+@@ -5103,7 +5113,7 @@ int main(int argc, char** argv) {
+                                    "GMEM binned by the hardware: " + std::to_string(poff) + " pixels differ from sysmem; the VSC wrote " +
+                                        std::to_string(sizes[0]) + " and " + std::to_string(sizes[1]) + " bytes of draw stream for pipes 0 and 1");
+                         }
+-                        report(have && st == 0 && gtl == 24 && off == 0 && twinOff > 100000,
++                        report(have && st == 0 && gtl == 26 /* veux: the 619's 32-row tiles */ && off == 0 && twinOff > 100000,
+                                "GMEM: 5 blended triangles over a 1125x2436 BGRA8 pattern in " + std::to_string(gtl) + " tiles: " + std::to_string(off) +
+                                    " pixels differ from sysmem; twin without the loads: " + std::to_string(twinOff) + " differ (must be many)");
+                         // framebuffer fetch across the tiles: tri_fb (the target's (g, b, r, 1) at each pixel) three times
+@@ -5148,7 +5158,7 @@ int main(int argc, char** argv) {
+                                        "GMEM: framebuffer fetch over part of the screen in " + std::to_string(cg) + " tiles: " + std::to_string(coff) +
+                                            " pixels differ from sysmem; " + std::to_string(cchanged) + " changed");
+                             }
+-                            report(fhave && fs == 0 && fg == 24 && foff == 0 && changed > 1400000 && changed <= 1500000,
++                            report(fhave && fs == 0 && fg == 26 /* veux */ && foff == 0 && changed > 1400000 && changed <= 1500000,
+                                    "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
+                                        " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
+                         }
+@@ -6485,12 +6495,75 @@ int main(int argc, char** argv) {
+                             cb->waitUntilCompleted();
+                         }
+                         std::vector<uint8_t> bo = textureBo(*t);
+-                        uint32_t right = 0, first = 0;
++                        uint32_t right = 0, first = 0, badAt = ~0u, badPx = 0, rowsRight = 0;
++                        std::string rowMap;
+                         for (uint32_t k = 0; k < W * H; k++) {
+                             uint32_t px;
+                             memcpy(&px, bo.data() + (k / W) * t->bytesPerRow() + uint64_t(k % W) * 4, 4);
+                             if (k == 0) first = px;
+                             right += px == 0xffa06020u;
++                            if (px != 0xffa06020u && badAt == ~0u) { badAt = k; badPx = px; }
++                        }
++                        // per row: '#' all right, '.' none, '+' some
++                        for (uint32_t j = 0; j < H; j++) {
++                            uint32_t nr = 0;
++                            for (uint32_t i = 0; i < W; i++) {
++                                uint32_t px;
++                                memcpy(&px, bo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
++                                nr += px == 0xffa06020u;
++                            }
++                            rowsRight += nr == W;
++                            rowMap += nr == W ? '#' : nr == 0 ? '.' : '+';
++                        }
++                        for (uint32_t j : {0u, 1u, 2u, 33u}) {
++                            std::string ys;
++                            for (uint32_t i = 0; i < W; i++) {
++                                char hx[4];
++                                snprintf(hx, sizeof(hx), "%02x", bo[j * t->bytesPerRow() + uint64_t(i) * 4]);
++                                ys += hx;
++                                ys += (i % 16 == 15) ? " | " : " ";
++                            }
++                            fprintf(stderr, "ycbcr row %u Y: %s\n", j, ys.c_str());
++                        }
++                        fprintf(stderr, "ycbcr detail: first wrong pixel %u (x %u y %u) reads %08x; rows all right %u; rows %s\n",
++                                badAt, badAt == ~0u ? 0 : badAt % W, badAt == ~0u ? 0 : badAt / W, badPx, rowsRight, rowMap.c_str());
++                        // where each pixel's luma comes from: the luma plane filled with its column (run 0) or its row (run 1),
++                        // the chroma plane with 0xc0 | its byte index / 2 (run 0) or 0x80 | its row (run 1)
++                        if (right != W * H) {
++                            const a6xx::TexConst dd = yt->sampledDescriptor();
++                            std::string ds;
++                            for (int k = 0; k < 12; k++) {
++                                char hx[12];
++                                snprintf(hx, sizeof(hx), "%08x ", dd.dword[k]);
++                                ds += hx;
++                            }
++                            fprintf(stderr, "ycbcr descriptor: %s\n", ds.c_str());
++                            for (int run = 0; run < 2; run++) {
++                                IOSurfaceLock(yuv, 0, nullptr);
++                                for (uint32_t j = 0; j < H; j++)
++                                    for (uint32_t i = 0; i < W; i++) y0[j * IOSurfaceGetBytesPerRowOfPlane(yuv, 0) + i] = uint8_t(run == 0 ? i : j);
++                                for (uint32_t j = 0; j < H / 2; j++)
++                                    for (uint32_t i = 0; i < W; i++)
++                                        c0[j * IOSurfaceGetBytesPerRowOfPlane(yuv, 1) + i] = uint8_t(run == 0 ? (0xc0 | (i / 2)) : (0x80 | j));
++                                IOSurfaceUnlock(yuv, 0, nullptr);
++                                fillBo(*t, canary);
++                                auto cb2 = queue->commandBuffer();
++                                if (cb2->draw(texProg, rp, drawOf(0, 6), Bindings{}, fsb)) {
++                                    cb2->commit();
++                                    cb2->waitUntilCompleted();
++                                }
++                                std::vector<uint8_t> b2 = textureBo(*t);
++                                for (uint32_t j : {0u, 1u, 5u, 33u}) {
++                                    std::string ys;
++                                    for (uint32_t i = 0; i < W; i++) {
++                                        char hx[4];
++                                        snprintf(hx, sizeof(hx), "%02x", b2[j * t->bytesPerRow() + uint64_t(i) * 4]);
++                                        ys += hx;
++                                        ys += (i % 16 == 15) ? " | " : " ";
++                                    }
++                                    fprintf(stderr, "ycbcr map %s row %u: %s\n", run == 0 ? "column" : "row", j, ys.c_str());
++                                }
++                            }
+                         }
+                         report(ok && completed(*cb) && right == W * H, "ycbcr, '420f' sampled as one texture: " + std::to_string(right) +
+                                                                            " of 4096 pixels 20 60 a0 ff (Y, Cb, Cr); pixel 0 reads " + hex8(first) +

@@ -1,0 +1,533 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -44,6 +44,24 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+         -Warray-bounds-pointer-arithmetic
+ SFLAGS+= -include meta_features.h
+ 
++# This provider is built into VEUX; other boards use their normal kext.
++ifeq ($(CURRENT_MACHINE_CONFIG),VEUX)
++VEUX_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/veux_libpthread
++VEUX_PTHREAD_INC = -I$(VEUX_PTHREAD_ROOT) -I$(VEUX_PTHREAD_ROOT)/private -I$(VEUX_PTHREAD_ROOT)/include
++veux_pthread_init.o_INCFLAGS = $(VEUX_PTHREAD_INC)
++veux_pthread_support.o_INCFLAGS = $(VEUX_PTHREAD_INC)
++veux_pthread_synch.o_INCFLAGS = $(VEUX_PTHREAD_INC)
++
++# Apple OSS HFS built in (bsd/veux_hfs): compiled like the kext, see veux_hfs_compat.h.
++# The compat header must come after the kernel's -D options, hence _CFLAGS_ADD.
++VEUX_HFS_ROOT = $(SRCROOT)/bsd/veux_hfs
++VEUX_HFS_OBJS = BTree.o BTreeAllocate.o BTreeMiscOps.o BTreeNodeOps.o BTreeNodeReserve.o BTreeScanner.o BTreeTreeOps.o BTreeWrapper.o CatalogUtilities.o FileExtentMapping.o FileIDsServices.o MacOSStubs.o UnicodeWrappers.o VolumeAllocation.o hfs_attrlist.o hfs_btreeio.o hfs_catalog.o hfs_chash.o hfs_cnode.o hfs_cprotect.o hfs_endian.o hfs_extents.o hfs_fsinfo.o hfs_hotfiles.o hfs_journal.o hfs_link.o hfs_lookup.o hfs_notification.o hfs_quota.o hfs_readwrite.o hfs_resize.o hfs_search.o hfs_vfsops.o hfs_vfsutils.o hfs_vnops.o hfs_xattr.o rangelist.o hfs_encodinghint.o hfs_encodings.o veux_hfs_iokit.o
++$(foreach o,$(VEUX_HFS_OBJS),$(eval $(o)_CFLAGS_ADD += -include $(VEUX_HFS_ROOT)/veux_hfs_compat.h -I$(VEUX_HFS_ROOT) -I$(VEUX_HFS_ROOT)/core))
++# HFSEncodings is a separate kext on Apple with its own allocation counter.
++hfs_encodings.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated
++hfs_encodinghint.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated
++endif
++
+ #
+ # Directories for mig generated files
+ #
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,30 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/veux_ufs.c			standard
++bsd/dev/veux_sample.c			standard
++bsd/dev/veux_keys.c			standard
++bsd/dev/veux_touch.c			standard
++bsd/dev/veux_spmi.c			standard
++bsd/dev/veux_usb.c			standard
++bsd/dev/veux_bt.c			standard
++bsd/dev/veux_bt_host.c		standard
++bsd/dev/veux_gauge.c			standard
++bsd/dev/veux_gpu.c			standard
++bsd/dev/veux_torch.c			standard
++bsd/dev/veux_thermal.c			standard
++bsd/dev/veux_rpm.c			standard
++bsd/dev/veux_scm.c			standard
++bsd/dev/veux_smem.c			standard
++bsd/dev/veux_wlan.c			standard
++bsd/dev/redwood_sta.c		standard
++bsd/dev/redwood_net.c		standard
++bsd/dev/redwood_apple80211.c	standard
++bsd/dev/topaz_sta.c		standard
++bsd/dev/veux_fat.c			standard
++bsd/dev/veux_haptic.c			standard
++bsd/dev/veux_speaker.c			standard
++bsd/dev/veux_rpmglink.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -361,6 +385,9 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/veux_pthread_init.c	standard
++bsd/pthread/veux_pthread_support.c	standard
++bsd/pthread/veux_pthread_synch.c	standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+@@ -378,6 +405,50 @@ bsd/kern/kern_core.c			optional config_coredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/veux_amfi.c			standard
++
++# Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
++bsd/veux_hfs/core/BTree.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeAllocate.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeMiscOps.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeNodeOps.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeNodeReserve.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeScanner.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeTreeOps.c		optional veux_hfs
++bsd/veux_hfs/core/BTreeWrapper.c		optional veux_hfs
++bsd/veux_hfs/core/CatalogUtilities.c		optional veux_hfs
++bsd/veux_hfs/core/FileExtentMapping.c		optional veux_hfs
++bsd/veux_hfs/core/FileIDsServices.c		optional veux_hfs
++bsd/veux_hfs/core/MacOSStubs.c		optional veux_hfs
++bsd/veux_hfs/core/UnicodeWrappers.c		optional veux_hfs
++bsd/veux_hfs/core/VolumeAllocation.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_attrlist.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_btreeio.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_catalog.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_chash.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_cnode.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_cprotect.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_endian.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_extents.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_fsinfo.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_hotfiles.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_journal.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_link.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_lookup.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_notification.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_quota.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_readwrite.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_resize.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_search.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_vfsops.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_vfsutils.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_vnops.c		optional veux_hfs
++bsd/veux_hfs/core/hfs_xattr.c		optional veux_hfs
++bsd/veux_hfs/core/rangelist.c		optional veux_hfs
++bsd/veux_hfs/hfs_encodings/hfs_encodinghint.c		optional veux_hfs
++bsd/veux_hfs/hfs_encodings/hfs_encodings.c		optional veux_hfs
++bsd/veux_hfs/veux_hfs_iokit.c		optional veux_hfs
++
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+diff --git a/config/MASTER b/config/MASTER
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -113,6 +113,7 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+ #	4.4 filesystems
+ #
+ options		MOCKFS		# Boot from an executable	# <mockfs>
++options		VEUX_HFS	# Built-in Apple OSS HFS (VEUX)	# <veux_hfs>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
+diff --git a/config/MASTER.arm64.veux b/config/MASTER.arm64.veux
+new file mode 100644
+--- /dev/null
++++ b/config/MASTER.arm64.veux
+@@ -0,0 +1,115 @@
++#
++# veux (Redmi Note 11 Pro 5G, SM6375): MASTER.arm64.MacOSX plus the open-source
++# arm64 assembly and pmap (nos_arm_asm, nos_arm_pmap). Apple's own SoC configs
++# link those from the KDK's closed lib<SOC>.os.<CONFIG>.a instead, which is
++# arm64e and Apple-silicon specific. kperf/kpc stay (xnu does not build without
++# kperf); osfmk/arm64/kpc.c is a stub with no hardware counters.
++#
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#  
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#  
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE ]
++#  BSD_DEV =        [ BSD_BASE config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
++#  FILESYS_BASE =   [ devfs fdesc fifo mockfs veux_hfs fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_fse quota namedstreams config_imgsrc_access config_triggers config_searchfs config_volfs config_appledouble nullfs bindfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
++#  NFS =            [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk config_mbuf_jumbo if_bridge MULTIPATH if_fake remote_vif ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf pflog ]
++#  MULTIPATH =      [ multipath mptcp ]
++#if SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED
++#  HIBERNATION =    [ ]
++#else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
++#  HIBERNATION =    [ ]
++#endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
++#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep iokitstats HIBERNATION ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips crypto_sha2 config_img4 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#if SOC_IS_VIRTUALIZED
++#  PARAVIRT_BASE =  [ config_pv_ticket ]
++#else
++#  PARAVIRT_BASE =  [ ]
++#endif /*SOC_IS_VIRTUALIZED*/
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_arm_pfz config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated PARAVIRT_BASE config_ledger_interval_max ]
++#  MACH_RELEASE =   [ MACH_BASE ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi ]
++#  SECURITY =       [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  BASE =           [ PF VPN SECURITY NFS ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE    PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG      PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_MACF_LAZY_VNODE_LABELS   # Turn on labels, don't preallocate
++
++options CONFIG_HYPERVISOR_PUBLIC   # unrestricted entitlement for hypervisor
++
++options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
++options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -75,48 +75,13 @@ _mach_bridge_recv_timestamps
+ _mach_bridge_init_timestamp
+ _mach_bridge_set_params
+ _vfs_resolver_result
+-_pmap_iommu_init
+-_pmap_iommu_iovmalloc
+-_pmap_iommu_map
+-_pmap_iommu_unmap
+-_pmap_iommu_iovmfree
+-_pmap_iommu_ioctl
+-_pmap_iommu_alloc_contiguous_pages
+-_nvme_ppl_get_desc
+-_sart_get_desc
+-_t8020dart_get_desc
+-_t8020dart_vo_tte
+-_t6000dart_get_desc
+-_t6000dart_vo_tte
+-_t8110dart_get_desc
+-_t8110dart_max_translation_levels
+-_t8110dart_vo_tte
+-_t8110dart_vo_tt_index
+ _ml_mcache_flush_callback_register
+-_uat_get_desc
+ _set_invalidate_hmac_function
+ _PE_panic_debugging_enabled
+ _register_additional_panic_data_buffer
+ _apply_func_phys
+ _Switch_context
+ _gT1Sz
+-__ZN26IOUnifiedAddressTranslator10gMetaClassE
+-__ZN26IOUnifiedAddressTranslator10superClassE
+-__ZN26IOUnifiedAddressTranslator17getPageTableEntryEy
+-__ZN26IOUnifiedAddressTranslator18setClientContextIDEjb
+-__ZN26IOUnifiedAddressTranslator21removeClientContextIDEv
+-__ZN26IOUnifiedAddressTranslator19isPageFaultExpectedEyj
+-__ZN26IOUnifiedAddressTranslator22registerTaskForServiceEP4taskP9IOService
+-__ZN26IOUnifiedAddressTranslator23createMappingInApertureEjP18IOMemoryDescriptorjym
+-__ZN26IOUnifiedAddressTranslator23getTotalPageTableMemoryEv
+-__ZN26IOUnifiedAddressTranslator3mapEP11IOMemoryMapj
+-__ZN26IOUnifiedAddressTranslator5doMapEP18IOMemoryDescriptoryyj
+-__ZN26IOUnifiedAddressTranslator5unmapEP11IOMemoryMap
+-__ZN26IOUnifiedAddressTranslator7doUnmapEP18IOMemoryDescriptoryy
+-__ZN26IOUnifiedAddressTranslator8taskDiedEv
+-__ZN26IOUnifiedAddressTranslator12commitUnmapsEv
+-__ZN26IOUnifiedAddressTranslator14prepareFWUnmapEyy
+-__ZTV26IOUnifiedAddressTranslator
+ __ZN24IOBufferMemoryDescriptor18initWithGuardPagesEP4taskjy
+ __ZN24IOBufferMemoryDescriptor20inTaskWithGuardPagesEP4taskjy
+ __ZN27IOGuardPageMemoryDescriptor12initWithSizeEm
+diff --git a/config/Private.exports b/config/Private.exports
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -775,11 +775,9 @@ _kernel_image4_get_monitor_exports
+ _pmap_claim_reserved_ppl_page
+ _pmap_free_reserved_ppl_page
+ _pmap_in_ppl
+-_pmap_has_iofilter_protected_write
+ _pmap_iofilter_protected_write
+ _pmap_lookup_in_static_trust_cache
+ _pmap_lookup_in_loaded_trust_caches
+-_pmap_cs_configuration
+ _port_name_to_task:_port_name_to_task_external
+ _port_name_to_thread
+ _post_sys_powersource
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,65 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++    "   {"
++    "     'IOClass'         = VeuxPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'xiaomi,veux';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = VeuxCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo660';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleKeyStore;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleKeyStore;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOWatchdog;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOWatchdog;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOCoreSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleCLCD;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'veux,display';"
++    "   },"
++    "   {"
++    "     'IOClass'         = VeuxHIDButtons;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = VeuxHIDButtons;"
++    "   },"
++    "   {"
++    "     'IOClass'         = VeuxHIDTouch;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = VeuxHIDTouch;"
++    "   },"
++    "   {"
++    "     'IOClass'         = VeuxBattery;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = VeuxBattery;"
++    "   },"
++    "   {"
++    "     'IOClass'         = VeuxGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = VeuxGPU;"
++    "   },"
++    "   {"
++    "     'IOClass'         = HakiosGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = HakiosGPU;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -5,3 +5,24 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ 
+ # SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
++
++# VEUX device-tree platform (empty translation unit on other boards)
++iokit/Kernel/arm/VeuxPlatformExpert.cpp                         optional iokitcpp
++
++iokit/Kernel/arm/VeuxCPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/VeuxEntitlements.cpp                           optional iokitcpp
++iokit/Kernel/arm/VeuxKeyStore.cpp                               optional iokitcpp
++iokit/Kernel/arm/VeuxWatchdog.cpp                               optional iokitcpp
++iokit/Kernel/arm/VeuxSurface.cpp                                optional iokitcpp
++iokit/Kernel/arm/VeuxFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/VeuxIPAppender.cpp                             optional iokitcpp
++iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
++iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
++iokit/Kernel/arm/VeuxBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/VeuxGPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/VeuxHakiosGPU.cpp                              optional iokitcpp
++iokit/Kernel/arm/VeuxBluetooth.cpp		optional iokitcpp
++iokit/Kernel/arm/hid/VeuxHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -19,6 +19,51 @@ include $(MakeInc_def)
+ CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
+ SFLAGS+= -include meta_features.h
+ 
++ifeq ($(CURRENT_MACHINE_CONFIG),VEUX)
++VEUX_AES_ROOT = $(SRCROOT)/libkern/crypto/veux_bearssl
++VEUX_AES_INC = -I$(VEUX_AES_ROOT)/inc -I$(VEUX_AES_ROOT)/src
++veux_aes.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes_ct.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes_ct_enc.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes_ct_dec.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes_ct_cbcenc.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes_ct_cbcdec.o_INCFLAGS = $(VEUX_AES_INC)
++veux_aes.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_aes_ct.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_aes_ct_enc.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_aes_ct_dec.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_aes_ct_cbcenc.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_aes_ct_cbcdec.o_CFLAGS_ADD += -mgeneral-regs-only
++corecrypto_aes.o_CFLAGS_ADD += -mgeneral-regs-only
++# BearSSL MD5 behind the legacy MD5Init/Update/Final API (corecrypto_md5.c).
++veux_md5.o_INCFLAGS = $(VEUX_AES_INC)
++veux_dec32le.o_INCFLAGS = $(VEUX_AES_INC)
++veux_enc32le.o_INCFLAGS = $(VEUX_AES_INC)
++corecrypto_md5.o_INCFLAGS = $(VEUX_AES_INC)
++veux_md5.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_dec32le.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_enc32le.o_CFLAGS_ADD += -mgeneral-regs-only
++corecrypto_md5.o_CFLAGS_ADD += -mgeneral-regs-only
++# BearSSL SHA-1 behind the legacy SHA1Init/Update/Final API (corecrypto_sha1.c).
++veux_sha1.o_INCFLAGS = $(VEUX_AES_INC)
++veux_dec32be.o_INCFLAGS = $(VEUX_AES_INC)
++veux_enc32be.o_INCFLAGS = $(VEUX_AES_INC)
++corecrypto_sha1.o_INCFLAGS = $(VEUX_AES_INC)
++veux_sha1.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_dec32be.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_enc32be.o_CFLAGS_ADD += -mgeneral-regs-only
++corecrypto_sha1.o_CFLAGS_ADD += -mgeneral-regs-only
++# BearSSL SHA-384/512 for SHA384_*/SHA512_* (corecrypto_sha2.c).
++veux_sha2big.o_INCFLAGS = $(VEUX_AES_INC)
++veux_dec64be.o_INCFLAGS = $(VEUX_AES_INC)
++veux_enc64be.o_INCFLAGS = $(VEUX_AES_INC)
++corecrypto_sha2.o_INCFLAGS = $(VEUX_AES_INC)
++veux_sha2big.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_dec64be.o_CFLAGS_ADD += -mgeneral-regs-only
++veux_enc64be.o_CFLAGS_ADD += -mgeneral-regs-only
++corecrypto_sha2.o_CFLAGS_ADD += -mgeneral-regs-only
++endif
++
+ # Runtime support functions don't interact well with LTO (9294679)
+ stack_protector.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
+ 
+diff --git a/libkern/conf/files b/libkern/conf/files
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -97,6 +97,21 @@ libkern/crypto/corecrypto_sha1.c		optional crypto
+ libkern/crypto/corecrypto_md5.c			optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
++libkern/crypto/veux_aes.c	optional crypto
++libkern/crypto/veux_aes_ct.c	optional crypto
++libkern/crypto/veux_aes_ct_enc.c	optional crypto
++libkern/crypto/veux_aes_ct_dec.c	optional crypto
++libkern/crypto/veux_aes_ct_cbcenc.c	optional crypto
++libkern/crypto/veux_aes_ct_cbcdec.c	optional crypto
++libkern/crypto/veux_md5.c	optional crypto
++libkern/crypto/veux_dec32le.c	optional crypto
++libkern/crypto/veux_enc32le.c	optional crypto
++libkern/crypto/veux_sha1.c	optional crypto
++libkern/crypto/veux_dec32be.c	optional crypto
++libkern/crypto/veux_enc32be.c	optional crypto
++libkern/crypto/veux_sha2big.c	optional crypto
++libkern/crypto/veux_dec64be.c	optional crypto
++libkern/crypto/veux_enc64be.c	optional crypto
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+ libkern/crypto/corecrypto_rand.c		optional crypto
+ libkern/crypto/corecrypto_rsa.c		    optional crypto
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -40,6 +40,7 @@ EXPORT_MD_LIST = \
+ 	monotonic.h \
+ 	perfmon_arm64_regs.h \
+ 	proc_reg.h \
++	veux_early.h \
+ 	asm.h \
+ 	tlb.h \
+ 	pal_hibernate.h
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -40,6 +40,7 @@ osfmk/arm64/dbgwrap.c		standard
+ osfmk/arm/arm_timer.c		standard
+ osfmk/arm/arm_init.c	optional config_pmap_ppl
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
++osfmk/arm64/veux_early.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+ osfmk/arm64/loose_ends.c	standard
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -17,7 +17,8 @@ PRIVATE_KERNELFILES = \
+ 	boot.h \
+ 	H13.h \
+ 	VMAPPLE.h \
+-	BCM2837.h
++	BCM2837.h \
++	VEUX.h
+ 
+ 
+ # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).

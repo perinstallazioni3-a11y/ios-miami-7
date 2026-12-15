@@ -1,0 +1,3039 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_smem.c
+@@ -0,0 +1,3034 @@
++/*
++ * veux SMEM, step 1: READ-ONLY look at the memory the processors share (vendor DT smem@80900000,
++ * 0x200000; layout as Linux drivers/soc/qcom/smem.c and smp2p.c). The partition table "$TOC" is in
++ * the last 4 KiB; each partition ("$PRT") between two hosts holds items, each after a 16-byte
++ * header (canary 0xa5a5). SMP2P items are bit sets a processor raises for another: the ADSP's
++ * "slave-kernel" entry (item 429 in the APPS-ADSP partition, host 2) carries its ready bit (bit 1)
++ * and fatal bit (bit 0), the way Linux's qcom_q6v5 waits for a booted DSP. Logged "VEUX SMEM:".
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void veux_smem_dump(const char *when);
++
++#define SMEM_PA    0x80900000u
++#define SMEM_SIZE  0x200000u
++
++static vm_offset_t smem;
++
++static uint32_t
++rd32(uint32_t off)
++{
++	return *(volatile uint32_t *)(smem + off);
++}
++
++static uint16_t
++rd16(uint32_t off)
++{
++	return *(volatile uint16_t *)(smem + off);
++}
++
++static void
++smp2p_dump(uint32_t item_off, uint32_t item_size, unsigned item)
++{
++	if (item_size < 24 || rd32(item_off) != 0x504d5324u) {	/* "$SMP" */
++		printf("VEUX SMEM: item %u is not an SMP2P item (%#x)\n", item, rd32(item_off));
++		return;
++	}
++	uint16_t lp = rd16(item_off + 8), rp = rd16(item_off + 10), total = rd16(item_off + 12),
++	    valid = rd16(item_off + 14);
++	printf("VEUX SMEM: smp2p item %u: %u -> %u, %u of %u entries, flags %#x\n", item, lp, rp, valid, total,
++	    rd32(item_off + 16));
++	for (unsigned e = 0; e < valid && e < 16 && 20u + (e + 1) * 20u <= item_size; e++) {
++		uint32_t eo = item_off + 20 + e * 20;
++		char name[17];
++		for (unsigned c = 0; c < 16; c++) {
++			char ch = (char)*(volatile uint8_t *)(smem + eo + c);
++			name[c] = (ch >= 32 && ch < 127) ? ch : (ch ? '?' : 0);
++		}
++		name[16] = 0;
++		printf("VEUX SMEM:   '%s' = %#x\n", name, rd32(eo + 16));
++	}
++}
++
++void
++veux_smem_dump(const char *when)
++{
++	if (!smem) {
++		smem = ml_io_map(SMEM_PA, SMEM_SIZE);
++		if (!smem) {
++			printf("VEUX SMEM: mapping failed\n");
++			return;
++		}
++	}
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	if (rd32(pt) != 0x434f5424u) {	/* "$TOC" */
++		printf("VEUX SMEM %s: no partition table (%#x)\n", when, rd32(pt));
++		return;
++	}
++	uint32_t n = rd32(pt + 8);
++	printf("VEUX SMEM %s: partition table version %u, %u partitions\n", when, rd32(pt + 4), n);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		uint32_t off = rd32(e), size = rd32(e + 4);
++		uint16_t h0 = rd16(e + 12), h1 = rd16(e + 14);
++		if (size == 0 || off + size > SMEM_SIZE) {
++			continue;
++		}
++		bool adsp = (h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0);
++		printf("VEUX SMEM:  partition %u: hosts %u/%u offset %#x size %#x\n", i, h0, h1, off, size);
++		if (!adsp || rd32(off) != 0x54525024u) {	/* "$PRT" */
++			continue;
++		}
++		uint32_t free_unc = rd32(off + 12);
++		uint32_t p = off + 32;
++		for (unsigned k = 0; k < 256 && p + 16 <= off + free_unc; k++) {
++			if (rd16(p) != 0xa5a5u) {
++				printf("VEUX SMEM:  bad canary at %#x\n", p);
++				break;
++			}
++			uint16_t item = rd16(p + 2);
++			uint32_t isize = rd32(p + 4);
++			uint16_t pad_hdr = rd16(p + 10);
++			uint32_t data = p + 16 + pad_hdr;
++			if (item == 429 || item == 443) {
++				smp2p_dump(data, isize, item);
++			}
++			p = data + isize;
++		}
++	}
++}
++
++/*
++ * Step 2: our side of the ADSP's SMP2P edge (vendor DT qcom,smp2p-adsp: qcom,smem = <443 429>, inbound
++ * first; local pid 0, remote pid 2; doorbell IPCC client 3 signal 2). On the phone (10/12/2026) the
++ * ADSP, once started, made its item 443 (2 -> 0) with no entries. Linux's smp2p.c allocates the
++ * outbound item (429) in the APPS-ADSP partition, writes its header (16 entries), validates it by
++ * writing the version last, adds the "master-kernel" entry (qcom_q6v5's stop bit) and rings the
++ * doorbell. SMEM allocation as Linux's qcom_smem_alloc_private, under hardware mutex 3 (TCSR mutex,
++ * 0x340000 + 3 * 0x1000; APPS takes it by writing its id 1 and reading it back).
++ */
++extern void IODelay(unsigned microseconds);
++extern void IOSleep(unsigned int milliseconds);
++void veux_smp2p_adsp(void);
++
++static void
++wr32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(smem + off) = v;
++}
++
++static void
++wr16(uint32_t off, uint16_t v)
++{
++	*(volatile uint16_t *)(smem + off) = v;
++}
++
++static vm_offset_t smem_mutex;
++
++static bool
++smem_lock(void)
++{
++	if (!smem_mutex) {
++		smem_mutex = ml_io_map(0x00340000u + 3u * 0x1000u, 0x1000);
++		if (!smem_mutex) {
++			return false;
++		}
++	}
++	for (unsigned t = 0; t < 100000; t++) {
++		*(volatile uint32_t *)smem_mutex = 1u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (*(volatile uint32_t *)smem_mutex == 1u) {
++			return true;
++		}
++		IODelay(10);
++	}
++	printf("VEUX SMEM: hardware mutex 3 held by %#x\n", *(volatile uint32_t *)smem_mutex);
++	return false;
++}
++
++static void
++smem_unlock(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)smem_mutex = 0;
++}
++
++/* The partition shared by APPS (0) and host: its offset, or 0. */
++static uint32_t
++smem_partition(uint16_t host)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		uint16_t h0 = rd16(e + 12), h1 = rd16(e + 14);
++		if ((h0 == 0 && h1 == host) || (h0 == host && h1 == 0)) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? off : 0;
++		}
++	}
++	return 0;
++}
++
++/* An item of the partition: its data offset (and size), or 0. */
++static uint32_t
++smem_find(uint32_t part, uint16_t item, uint32_t *size)
++{
++	uint32_t free_unc = rd32(part + 12), p = part + 32;
++	for (unsigned k = 0; k < 512 && p + 16 <= part + free_unc; k++) {
++		if (rd16(p) != 0xa5a5u) {
++			return 0;
++		}
++		uint32_t isize = rd32(p + 4), data = p + 16 + rd16(p + 10);
++		if (rd16(p + 2) == item) {
++			if (size) {
++				*size = isize - rd16(p + 8);
++			}
++			return data;
++		}
++		p = data + isize;
++	}
++	return 0;
++}
++
++static uint32_t
++smem_alloc(uint32_t part, uint16_t item, uint32_t size)
++{
++	uint32_t got = smem_find(part, item, NULL);
++	if (got) {
++		return got;
++	}
++	if (!smem_lock()) {
++		return 0;
++	}
++	uint32_t free_unc = rd32(part + 12), free_cached = rd32(part + 16);
++	uint32_t asize = (size + 7u) & ~7u;
++	if (free_unc + 16u + asize > free_cached) {
++		smem_unlock();
++		printf("VEUX SMEM: partition full (%#x + %#x > %#x)\n", free_unc, asize, free_cached);
++		return 0;
++	}
++	uint32_t h = part + free_unc;
++	wr16(h, 0xa5a5u);
++	wr16(h + 2, item);
++	wr32(h + 4, asize);
++	wr16(h + 8, (uint16_t)(asize - size));
++	wr16(h + 10, 0);
++	wr32(h + 12, 0);
++	for (uint32_t b = 0; b < asize; b += 4) {
++		wr32(h + 16 + b, 0);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(part + 12, free_unc + 16u + asize);
++	smem_unlock();
++	return h + 16;
++}
++
++static vm_offset_t ipcc;
++
++static void
++ipcc_kick(uint16_t client, uint16_t signal)
++{
++	if (!ipcc) {
++		ipcc = ml_io_map(0x00208000u, 0x1000);
++	}
++	if (ipcc) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(ipcc + 0x0c) = ((uint32_t)client << 16) | signal;	/* IPCC_REG_SEND_ID */
++	}
++}
++
++static void veux_glink_add(int edge, const char *label, uint32_t part, uint16_t client);
++void veux_smp2p_modem(void);
++
++/*
++ * Our outbound SMP2P item for a remote processor and a wait for its ready bit (bit 1 of its
++ * "slave-kernel" entry; bit 0 is its fatal error). Vendor DT: ADSP host 2, items 443 in / 429 out,
++ * IPCC client 3; modem host 1, items 435 in / 428 out, IPCC client 2; signal 2 for SMP2P.
++ * Returns the APPS-remote partition, or 0.
++ */
++static uint32_t
++veux_smp2p(const char *label, uint16_t host, uint16_t in_item, uint16_t out_item, uint16_t client, unsigned wait_s)
++{
++	if (!smem && !(smem = ml_io_map(SMEM_PA, SMEM_SIZE))) {
++		return 0;
++	}
++	uint32_t part = smem_partition(host);
++	if (!part) {
++		printf("VEUX SMP2P: %s: no partition with host %u\n", label, host);
++		return 0;
++	}
++	uint32_t out = smem_alloc(part, out_item, 20u + 16u * 20u);
++	if (!out) {
++		printf("VEUX SMP2P: %s: item %u not allocated\n", label, out_item);
++		return 0;
++	}
++	if (rd32(out) != 0x504d5324u) {
++		wr32(out, 0x504d5324u);			/* "$SMP" */
++		wr16(out + 8, 0);			/* local pid: APPS */
++		wr16(out + 10, host);			/* remote pid */
++		wr16(out + 12, 16);			/* total entries */
++		wr16(out + 14, 0);			/* valid entries */
++		wr32(out + 16, 0);			/* flags */
++		*(volatile uint8_t *)(smem + out + 5) = 1;	/* features: SSR ack */
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint8_t *)(smem + out + 4) = 1;	/* version: the item is valid */
++		ipcc_kick(client, 2);
++		IOSleep(100);
++		static const char name[16] = "master-kernel";
++		for (unsigned c = 0; c < 16; c += 4) {
++			wr32(out + 20 + c, *(const uint32_t *)(name + c));
++		}
++		wr32(out + 36, 0);
++		__asm__ volatile("dsb sy" ::: "memory");
++		wr16(out + 14, 1);
++		ipcc_kick(client, 2);
++	}
++	printf("VEUX SMP2P: %s: item %u at %#x: version %u, %u entries\n", label, out_item, out,
++	    *(volatile uint8_t *)(smem + out + 4), rd16(out + 14));
++	uint32_t last = 0xffffffffu;
++	for (unsigned t = 0; t < wait_s * 4; t++) {
++		uint32_t isize = 0, in = smem_find(part, in_item, &isize);
++		uint32_t sig = in ? (rd16(in + 14) << 16) ^ rd32(in + 16) : 0, ready = 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			uint32_t v = rd32(in + 20 + e * 20 + 16);
++			sig = sig * 31u + v;
++			char n[13];
++			for (unsigned c = 0; c < 12; c++) {
++				n[c] = (char)*(volatile uint8_t *)(smem + in + 20 + e * 20 + c);
++			}
++			n[12] = 0;
++			if (strcmp(n, "slave-kernel") == 0) {
++				ready = v;
++			}
++		}
++		if (sig != last) {
++			last = sig;
++			if (in) {
++				smp2p_dump(in, isize, in_item);
++			}
++		}
++		if (ready & 1u) {
++			printf("VEUX SMP2P: %s: FATAL bit set after %u ms\n", label, t * 250);
++			return 0;
++		}
++		if (ready & 2u) {
++			printf("VEUX SMP2P: %s: ready after %u ms\n", label, t * 250);
++			return part;
++		}
++		IOSleep(250);
++	}
++	printf("VEUX SMP2P: %s: no ready bit after %u s\n", label, wait_s);
++	return 0;
++}
++
++void
++veux_smp2p_adsp(void)
++{
++	uint32_t part = veux_smp2p("adsp", 2, 443, 429, 3, 60);
++	if (part) {
++		/* The ADSP talks GLINK from here (IPCC client 3, signal 0). */
++		veux_glink_add(0, "adsp", part, 3);
++	}
++}
++
++/*
++ * An item of SMEM's global heap (not in a host's partition): the global partition (both hosts 0xfffe, SMEM v12),
++ * else the old table of contents at offset 160 (allocated, offset, size, aux_base). Its data offset, or 0.
++ */
++static uint32_t
++smem_global(uint16_t item, uint32_t *size)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		if (rd16(e + 12) == 0xfffeu && rd16(e + 14) == 0xfffeu) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? smem_find(off, item, size) : 0;
++		}
++	}
++	if (item >= 512) {
++		return 0;
++	}
++	uint32_t t = 160u + item * 16u;
++	if (rd32(t) != 1u || rd32(t + 4) == 0 || rd32(t + 4) >= SMEM_SIZE) {
++		return 0;
++	}
++	*size = rd32(t + 8);
++	return rd32(t + 4);
++}
++
++/*
++ * The modem's crash reason: SMEM item 421, a text the modem writes before it stops (Linux's qcom_q6v5_mss
++ * prints it as "fatal error received: ..."). Printable characters only, at most 240.
++ */
++static void
++modem_reason(const char *when)
++{
++	uint32_t size = 0, off = smem_global(421, &size);
++	if (!off || size == 0) {
++		printf("VEUX MODEM: %s: no crash reason in SMEM (item 421 not there)\n", when);
++		return;
++	}
++	char r[241];
++	unsigned k = 0;
++	for (uint32_t i = 0; i < size && k < 240; i++) {
++		uint8_t c = *(volatile uint8_t *)(smem + off + i);
++		if (c == 0) {
++			break;
++		}
++		r[k++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++	}
++	r[k] = 0;
++	printf("VEUX MODEM: %s: crash reason (%u bytes): \"%s\"\n", when, size, r);
++}
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++/*
++ * After the modem is ready nobody looked at its SMP2P bits any more, so on k76-k83 it stopped with no reason
++ * logged. This watches its "slave-kernel" entry for 30 minutes: every change is logged (bit 0 fatal, 1 ready,
++ * 2 handover, 3 stop-ack), and on the fatal bit the crash reason. Read only.
++ */
++static uint32_t modem_part;
++
++static void
++modem_watch(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t last = 0xffffffffu;
++	bool told = false;
++	for (unsigned t = 0; t < 30u * 60u * 4u; t++) {
++		uint32_t isize = 0, in = smem_find(modem_part, 435, &isize), v = 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			char n[13];
++			for (unsigned c = 0; c < 12; c++) {
++				n[c] = (char)*(volatile uint8_t *)(smem + in + 20 + e * 20 + c);
++			}
++			n[12] = 0;
++			if (strcmp(n, "slave-kernel") == 0) {
++				v = rd32(in + 20 + e * 20 + 16);
++			}
++		}
++		if (v != last) {
++			printf("VEUX MODEM: t=%u s: slave-kernel bits %#x -> %#x%s\n", t / 4u, last, v,
++			    (v & 1u) ? " (FATAL)" : "");
++			if ((v & 1u) && !told) {
++				modem_reason("fatal bit");
++				told = true;
++			}
++			last = v;
++		}
++		if (!told && (t == 4u * 60u || t == 4u * 600u)) {
++			modem_reason(t == 4u * 60u ? "60 s after ready" : "600 s after ready");
++		}
++		IOSleep(250);
++	}
++	printf("VEUX MODEM: watch ends after 30 min\n");
++}
++
++void
++veux_smp2p_modem(void)
++{
++	uint32_t part = veux_smp2p("modem", 1, 435, 428, 2, 120);
++	if (part) {
++		veux_glink_add(1, "modem", part, 2);
++		modem_part = part;
++		modem_reason("at ready");
++		thread_t th;
++		if (kernel_thread_start(modem_watch, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
++}
++
++/*
++ * Step 3: GLINK over SMEM with the ADSP, then QRTR on its "IPCRTR" channel. Polled, no interrupts.
++ * Ported from ios-spes's SpesModem.cpp (itself after topaz-woa's Glink.c and Linux's
++ * qcom_glink_smem.c / qcom_glink_native.c / net/qrtr): descriptor item 478 (32 bytes: our TX tail,
++ * head, our RX tail, head), our TX FIFO item 479 (16 KiB), the remote's TX FIFO item 480. Vendor DT
++ * qcom,glink/adsp: remote pid 2, doorbell IPCC client 3 signal 0; the IPCRTR channel's QMI services
++ * include 0x190 (sensors). SMEM is device memory here: byte copies, no memcpy.
++ */
++#define GL_DESC		478
++#define GL_FIFO_TX	479
++#define GL_FIFO_RX	480
++#define GL_TX_SIZE	0x4000u
++#define GL_INTENTS	8
++#define GL_INTENT_SIZE	0x4400u
++#define GL_LCID		1
++
++struct gl_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++
++struct gl_edge {
++	const char *label;
++	uint32_t part;
++	int state;	/* 0 none, 1 pending, 2 running */
++	uint16_t client;
++	uint32_t desc, tx, rx, rx_len, rcid, features, next_intent, rx_msgs, tx_msgs, drops;
++	bool remote_open, open_sent, open_acked, intents_sent, intent_req_sent;
++	uint32_t intents_logged, intent_reqs;
++	struct { uint32_t id, size; bool used; } ri[64];
++	unsigned ri_count;
++	uint8_t asm_buf[GL_INTENT_SIZE];
++	uint32_t asm_len;
++	uint32_t q_ver, q_node;
++	bool q_hello_sent, q_hello_rx;
++	unsigned ms, services;
++};
++static struct gl_edge gl_edges[2], *glc;
++#define gl (*glc)
++
++static void
++sm_rd(uint32_t off, void *dst, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		((uint8_t *)dst)[i] = *(volatile uint8_t *)(smem + off + i);
++	}
++}
++
++static void
++sm_wr(uint32_t off, const void *src, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		*(volatile uint8_t *)(smem + off + i) = ((const uint8_t *)src)[i];
++	}
++}
++
++static uint32_t
++gl_rx_avail(void)
++{
++	uint32_t h = rd32(gl.desc + 12), t = rd32(gl.desc + 8);
++	return h >= t ? h - t : gl.rx_len - t + h;
++}
++
++static void
++gl_rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + off;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	uint32_t n1 = n < gl.rx_len - t ? n : gl.rx_len - t;
++	__asm__ volatile("dmb ld" ::: "memory");
++	sm_rd(gl.rx + t, dst, n1);
++	if (n > n1) {
++		sm_rd(gl.rx, (uint8_t *)dst + n1, n - n1);
++	}
++}
++
++static void
++gl_rx_advance(uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + n;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 8, t);
++}
++
++static uint32_t
++gl_tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = n < GL_TX_SIZE - head ? n : GL_TX_SIZE - head;
++	sm_wr(gl.tx + head, src, n1);
++	if (n > n1) {
++		sm_wr(gl.tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GL_TX_SIZE ? head - GL_TX_SIZE : head;
++}
++
++static bool
++gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail = 0, avail = 0;
++	int n;
++	for (n = 0; n < 1000; n++) {
++		head = rd32(gl.desc + 4);
++		tail = rd32(gl.desc + 0);
++		avail = tail <= head ? GL_TX_SIZE - head + tail : tail - head;
++		avail = avail < 16 ? 0 : avail - 16;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		printf("VEUX GLINK: TX FIFO full (head %#x tail %#x)\n", head, tail);
++		return false;
++	}
++	head = gl_tx_put(head, hdr, hlen);
++	if (dlen) {
++		head = gl_tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GL_TX_SIZE) {
++		head -= GL_TX_SIZE;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 4, head);
++	ipcc_kick(gl.client, 0);
++	gl.tx_msgs++;
++	return true;
++}
++
++static void
++gl_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct gl_msg m = { cmd, p1, p2 };
++	gl_tx(&m, sizeof(m), NULL, 0);
++}
++
++static void
++gl_open(void)
++{
++	struct { struct gl_msg m; char name[8]; } __attribute__((packed)) req = { { 2, GL_LCID, 7 }, "IPCRTR" };
++	gl_tx(&req, sizeof(req), NULL, 0);
++	gl.open_sent = true;
++}
++
++static void
++gl_intents(uint32_t count, uint32_t size)
++{
++	struct { struct gl_msg m; uint32_t pair[2 * GL_INTENTS]; } __attribute__((packed)) m;
++	bzero(&m, sizeof(m));
++	m.m.cmd = 5;
++	m.m.p1 = GL_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < GL_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = gl.next_intent++;
++	}
++	gl_tx(&m, (uint32_t)sizeof(struct gl_msg) + 8u * count, NULL, 0);
++}
++
++static bool
++gl_up(void)
++{
++	return gl.remote_open && gl.open_acked;
++}
++
++/* One QRTR packet to the remote, if it has a free RX intent; else ask for one. */
++static bool
++gl_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < gl.ri_count; i++) {
++		if (!gl.ri[i].used && gl.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == gl.ri_count) {
++		if (!gl.intent_req_sent) {
++			gl_cmd(7, GL_LCID, len);
++			gl.intent_req_sent = true;
++			if (gl.intent_reqs++ < 24) {
++				printf("VEUX GLINK: %s: t=%u ms: no free remote intent for %u bytes: asked for one\n", gl.label, gl.ms, len);
++			}
++		}
++		gl.drops++;
++		return false;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, GL_LCID, gl.ri[i].id }, len, 0 };
++	gl.ri[i].used = true;
++	return gl_tx(&h, sizeof(h), data, len);
++}
++
++#define QRTR_PORT_CTRL	0xfffffffeu
++#define QRTR_NODE_APPS	1u
++
++static bool
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint8_t buf[32 + 256];
++	if (len > 256) {
++		return false;
++	}
++	bzero(buf, sizeof(buf));
++	uint32_t n;
++	if (gl.q_ver == 2) {
++		buf[0] = 2;
++		buf[1] = (uint8_t)type;
++		buf[2] = type == 1 ? 1 : 0;
++		*(uint32_t *)(buf + 4) = len;
++		*(uint16_t *)(buf + 8) = QRTR_NODE_APPS;
++		*(uint16_t *)(buf + 10) = (uint16_t)src_port;
++		*(uint16_t *)(buf + 12) = (uint16_t)dst_node;
++		*(uint16_t *)(buf + 14) = (uint16_t)dst_port;
++		n = 16;
++	} else {
++		uint32_t *h = (uint32_t *)buf;
++		h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
++		h[4] = type == 1 ? 1 : 0; h[5] = len; h[6] = dst_node; h[7] = dst_port;
++		n = 32;
++	}
++	memcpy(buf + n, payload, len);
++	return gl_send(buf, (n + len + 3) & ~3u);
++}
++
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++
++/*
++ * Step 5: what the modem asks of the apps side, as Linux's userland gives it (pd-mapper and tqftpserv),
++ * here in the kernel, on the modem's edge only:
++ *   - the service registry locator (QMI service 0x40, version 1, instance 0): GET_DOMAIN_LIST (0x21) for a
++ *     service name answers the protection domains of the phone's own modemr.jsn / modemuw.jsn: "wlan/fw" and
++ *     "kernel/elf_loader" are in msm/modem/wlan_pd, "tms/servreg" in both, "gps/gps_service" and
++ *     "tms/pdr_enabled" in msm/modem/root_pd (instance 180 for all);
++ *   - TFTP over QRTR (service 0x1000, version 1, instance 0): read requests served from the modem_a partition
++ *     (FAT, read only: "/readonly/firmware/image/X" is image/X there), one block at a time; write requests and
++ *     files that are not there answered with a TFTP error. Nothing is ever written anywhere.
++ * Every request is logged.
++ */
++#define MS_LOC_PORT	0x4010u
++#define MS_TFTP_PORT	0x4011u
++#define MS_XFER_PORT	0x4012u
++#define MS_BLK_MAX	4096u
++#define MS_RMTFS_PORT	0x4013u
++#define RM_BUF_SIZE	(3u << 20)	/* the vendor DT's rmtfs_sharedmem size */
++#define RM_FILES	5
++
++extern void *veux_gpu_alloc(uint32_t size, uint64_t *gpu_addr);
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern void *IOMallocData(vm_size_t size);
++extern void IOFreeData(void *address, vm_size_t size);
++uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
++
++static struct {
++	unsigned announced;
++	bool fat_ok, fat_tried, x_final;
++	uint8_t q[4][32 + 32 + MS_BLK_MAX];	/* packets the modem had no buffer for yet, in order */
++	uint32_t q_len[4], q_head, q_count, q_lost;
++	unsigned files, blocks, x_next;
++	/* (xnu 0045) the one write at a time, into ms_rw[w_file] */
++	bool wx;
++	uint32_t w_node, w_port, w_blk, w_next;
++	int w_file;
++} ms;
++
++/*
++ * (xnu 0047) Reads, several at a time (k100: a new request took the place of one not finished), each sending up to
++ * a window of blocks per ACK (the modem asks for wsize 10 and acknowledges only a window's last block: k100 waited
++ * forever on a two-block read, and the modem's watchdog stopped it 65 s later, "DOG detects stalled initialization").
++ */
++#define MS_XFERS	4
++/*
++ * (step 21) The largest TFTP block we give, `veuxtftpblk` (default 1024, at most MS_BLK_MAX): the Pixel 3 port
++ * (andyleenz/pixel3-ios 0167, same modem family) found that blocks above 1024 do not fit the modem's reusable GLINK
++ * intents. Ours are 128 bytes (k100); larger packets wait for an intent asked for each time.
++ */
++static uint32_t ms_blk_cap;
++
++static uint32_t
++ms_blk(uint32_t asked)
++{
++	if (ms_blk_cap == 0) {
++		ms_blk_cap = 1024;
++		(void)PE_parse_boot_argn("veuxtftpblk", &ms_blk_cap, sizeof(ms_blk_cap));
++		if (ms_blk_cap < 8 || ms_blk_cap > MS_BLK_MAX) {
++			ms_blk_cap = 1024;
++		}
++	}
++	return asked == 0 ? 512 : (asked > ms_blk_cap ? ms_blk_cap : asked);
++}
++#define MS_WIN_MAX	4	/* the window we give: ms_send keeps at most 4 packets the modem has no buffer for */
++struct ms_xfer {
++	bool on, final;
++	uint32_t node, port, cl, size, seek, end, blk, last, win;
++	int ram;		/* (xnu 0045) the file is ms_rw[ram] (RAM), not modem_a's; -1: modem_a */
++	char name[64];
++};
++static struct ms_xfer ms_xs[MS_XFERS];
++
++/* the transfer for this port: its own, else a free one, else the oldest given out */
++static struct ms_xfer *
++ms_xfer_for(uint32_t node, uint32_t port, bool make)
++{
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (ms_xs[i].on && ms_xs[i].node == node && ms_xs[i].port == port) {
++			return &ms_xs[i];
++		}
++	}
++	if (!make) {
++		return NULL;
++	}
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (!ms_xs[i].on) {
++			return &ms_xs[i];
++		}
++	}
++	struct ms_xfer *x = &ms_xs[ms.x_next++ % MS_XFERS];
++	printf("VEUX MPSS: tftp: %s: dropped for a new request (%u at once)\n", x->name, MS_XFERS);
++	return x;
++}
++
++/*
++ * (xnu 0045) /readwrite/ files the modem writes over TFTP, kept in RAM only (as tqftpserv keeps them in a directory of
++ * its own): never written to any partition, gone at the next boot. k98: with the EFS read, the modem wrote
++ * /readwrite/server_check.txt again and again (27 times), each refused ("read only"): it checks the server before it
++ * uses it.
++ */
++#define MS_RW_FILES	16
++#define MS_RW_MAX	(64u << 10)
++static struct {
++	char name[96];
++	uint8_t *data;
++	uint32_t size;
++} ms_rw[MS_RW_FILES];
++
++static int
++ms_rw_find(const char *name, bool make)
++{
++	int free_slot = -1;
++	for (int i = 0; i < MS_RW_FILES; i++) {
++		if (ms_rw[i].data != NULL && strcmp(ms_rw[i].name, name) == 0) {
++			return i;
++		}
++		if (ms_rw[i].data == NULL && free_slot < 0) {
++			free_slot = i;
++		}
++	}
++	if (!make || free_slot < 0 || strlen(name) >= sizeof(ms_rw[0].name)) {
++		return -1;
++	}
++	extern void *IOMallocData(vm_size_t size);
++	ms_rw[free_slot].data = (uint8_t *)IOMallocData(MS_RW_MAX);
++	if (ms_rw[free_slot].data == NULL) {
++		return -1;
++	}
++	strlcpy(ms_rw[free_slot].name, name, sizeof(ms_rw[0].name));
++	ms_rw[free_slot].size = 0;
++	return free_slot;
++}
++
++/* A QRTR packet to the modem now, or kept and sent again from the poll until the modem has room for it. */
++static bool
++ms_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	static uint8_t buf[32 + 32 + MS_BLK_MAX];
++	if (len > MS_BLK_MAX + 32) {
++		return false;
++	}
++	/*
++	 * veuxmsslow=1 (with ufslogsecs=1, the default with veuxdebug=1): 1.5 s before every packet to the modem, so the
++	 * lines about the request it answers are on disk before the modem goes on. k89: the whole SoC went to crash dump
++	 * within a second of the modem's two EFS reads, and the lines after them never reached the disk.
++	 */
++	static int slow = -1;
++	if (slow < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("veuxmsslow", &v, sizeof(v));
++		slow = v ? 1 : 0;
++	}
++	if (slow) {
++		IOSleep(1500);
++	}
++	bzero(buf, 32);
++	uint32_t *h = (uint32_t *)buf;
++	h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
++	h[4] = 0; h[5] = len; h[6] = dst_node; h[7] = dst_port;
++	memcpy(buf + 32, payload, len);
++	uint32_t n = (32 + len + 3) & ~3u;
++	if (gl.q_ver == 2) {
++		bzero(buf, 16);
++		buf[0] = 2; buf[1] = (uint8_t)type;
++		*(uint32_t *)(buf + 4) = len;
++		*(uint16_t *)(buf + 8) = QRTR_NODE_APPS;
++		*(uint16_t *)(buf + 10) = (uint16_t)src_port;
++		*(uint16_t *)(buf + 12) = (uint16_t)dst_node;
++		*(uint16_t *)(buf + 14) = (uint16_t)dst_port;
++		memmove(buf + 16, payload, len);
++		n = (16 + len + 3) & ~3u;
++	}
++	if (ms.q_count == 0 && gl_send(buf, n)) {
++		return true;
++	}
++	if (ms.q_count == 4) {
++		if (ms.q_lost++ < 10) {
++			printf("VEUX MPSS: send queue full: packet type %u to %u:%#x lost\n", type, dst_node, dst_port);
++		}
++		return false;
++	}
++	uint32_t slot = (ms.q_head + ms.q_count++) % 4;
++	memcpy(ms.q[slot], buf, n);
++	ms.q_len[slot] = n;
++	return false;
++}
++
++static void
++ms_announce(uint32_t service, uint32_t instance, uint32_t port)
++{
++	/* to the modem's node (its HELLO came from node 0), as Linux's qrtr ns announce_servers() answers a HELLO */
++	uint32_t c[5] = { 4, service, instance, QRTR_NODE_APPS, port };
++	ms_send(4, QRTR_PORT_CTRL, 0, QRTR_PORT_CTRL, c, sizeof(c));
++}
++
++/* QMI: a TLV appended at *off */
++static void
++qmi_tlv(uint8_t *b, uint32_t *off, uint8_t type, const void *v, uint16_t len)
++{
++	b[*off] = type;
++	memcpy(b + *off + 1, &len, 2);
++	memcpy(b + *off + 3, v, len);
++	*off += 3u + len;
++}
++
++static void
++ms_locator(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || p[0] != 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), msg = (uint16_t)(p[3] | p[4] << 8);
++	char name[65] = "";
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint8_t t = p[o];
++		uint16_t l = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (t == 1 && l < sizeof(name)) {
++			memcpy(name, p + o + 3, l);
++			name[l] = 0;
++		}
++		o += 3u + l;
++	}
++	uint8_t r[256];
++	uint32_t off = 7;
++	uint16_t result[2] = { 0, 0 };
++	qmi_tlv(r, &off, 2, result, 4);
++	unsigned n = 0;
++	if (msg == 0x21) {
++		static const struct { const char *svc, *pd; } map[] = {
++			{ "wlan/fw", "msm/modem/wlan_pd" }, { "kernel/elf_loader", "msm/modem/wlan_pd" },
++			{ "tms/servreg", "msm/modem/root_pd" }, { "tms/servreg", "msm/modem/wlan_pd" },
++			{ "tms/pdr_enabled", "msm/modem/root_pd" }, { "gps/gps_service", "msm/modem/root_pd" },
++		};
++		uint8_t list[1 + 4 * 76];
++		uint32_t lo = 1;
++		for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
++			if (strcmp(name, map[i].svc) != 0) {
++				continue;
++			}
++			uint8_t nl = (uint8_t)strlen(map[i].pd);
++			uint32_t inst = 180, data = 0;
++			list[lo++] = nl;
++			memcpy(list + lo, map[i].pd, nl);
++			lo += nl;
++			memcpy(list + lo, &inst, 4);
++			lo += 4;
++			list[lo++] = 0;		/* service_data_valid */
++			memcpy(list + lo, &data, 4);
++			lo += 4;
++			n++;
++		}
++		list[0] = (uint8_t)n;
++		uint16_t total = (uint16_t)n, rev = 1;
++		qmi_tlv(r, &off, 0x10, &total, 2);
++		qmi_tlv(r, &off, 0x11, &rev, 2);
++		qmi_tlv(r, &off, 0x12, list, (uint16_t)lo);
++	} else {
++		result[0] = 1;		/* QMI_RESULT_FAILURE */
++		result[1] = 0x1e;	/* QMI_ERR_NOT_SUPPORTED */
++		memcpy(r + 10, result, 4);
++	}
++	r[0] = 2;
++	memcpy(r + 1, &txn, 2);
++	memcpy(r + 3, &msg, 2);
++	uint16_t body = (uint16_t)(off - 7);
++	memcpy(r + 5, &body, 2);
++	printf("VEUX MPSS: locator: msg %#x for \"%s\" from %u:%#x: %u domain(s)\n", msg, name, node, port, n);
++	ms_send(1, MS_LOC_PORT, node, port, r, off);
++}
++
++static void
++ms_tftp_error(uint32_t node, uint32_t port, uint16_t code, const char *text)
++{
++	uint8_t e[80];
++	uint32_t l = (uint32_t)strlen(text);
++	e[0] = 0; e[1] = 5; e[2] = 0; e[3] = (uint8_t)code;
++	memcpy(e + 4, text, l + 1);
++	ms_send(1, MS_XFER_PORT, node, port, e, 5 + l);
++}
++
++/* block blk of the transfer, from seek + (blk - 1) * blksize; false when it cannot be read */
++static bool
++ms_tftp_block(struct ms_xfer *x, uint32_t blk)
++{
++	static uint8_t d[4 + MS_BLK_MAX];
++	uint32_t from = x->seek + (blk - 1) * x->blk;
++	uint32_t n = from >= x->end ? 0 : (x->end - from < x->blk ? x->end - from : x->blk);
++	d[0] = 0; d[1] = 3; d[2] = (uint8_t)(blk >> 8); d[3] = (uint8_t)blk;
++	if (n && x->ram >= 0) {
++		memcpy(d + 4, ms_rw[x->ram].data + from, n);
++	} else if (n) {
++		/*
++		 * (step 21) Read ahead 32 KiB: the WLAN image (3.9 MB) is about 3,900 blocks of 1 KiB, each a disk read in
++		 * the GLINK thread without this.
++		 */
++		static uint8_t ra[32768];
++		static uint32_t ra_cl, ra_off, ra_len;
++		if (ra_cl != x->cl || from < ra_off || from + n > ra_off + ra_len) {
++			uint32_t want = x->size - from < sizeof(ra) ? x->size - from : (uint32_t)sizeof(ra);
++			ra_cl = 0;
++			if (want < n || veux_fat_read(x->cl, x->size, from, ra, want)) {
++				ms_tftp_error(x->node, x->port, 0, "read error");
++				x->on = false;
++				return false;
++			}
++			ra_cl = x->cl;
++			ra_off = from;
++			ra_len = want;
++		}
++		memcpy(d + 4, ra + (from - ra_off), n);
++	}
++	x->last = blk;
++	x->final = n < x->blk;
++	ms.blocks++;
++	ms_send(1, MS_XFER_PORT, x->node, x->port, d, 4 + n);
++	if (x->final) {
++		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", x->name, x->end - x->seek, x->seek, blk);
++	}
++	return true;
++}
++
++/* a window of blocks from blk on, to the short last one at most */
++static void
++ms_tftp_window(struct ms_xfer *x, uint32_t blk)
++{
++	for (uint32_t i = 0; i < x->win; i++) {
++		if (!ms_tftp_block(x, blk + i) || x->final) {
++			return;
++		}
++	}
++}
++
++static uint32_t
++ms_num(const char *s)
++{
++	uint32_t v = 0;
++	while (*s >= '0' && *s <= '9') {
++		v = v * 10 + (uint32_t)(*s++ - '0');
++	}
++	return v;
++}
++
++static void
++ms_tftp_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	char req[512];
++	if (len < 4 || len >= sizeof(req)) {
++		return;
++	}
++	memcpy(req, p, len);
++	req[len] = 0;
++	uint16_t op = (uint16_t)(p[0] << 8 | p[1]);
++	const char *file = req + 2, *mode = file + strlen(file) + 1;
++	uint32_t blk = 512, tsize = 0, rsize = 0, seek = 0, wsize = 0, timeout = 0;
++	bool has_blk = false, has_tsize = false, has_rsize = false, has_seek = false, has_wsize = false, has_to = false;
++	for (const char *o = mode + strlen(mode) + 1; o < req + len && *o;) {
++		const char *v = o + strlen(o) + 1;
++		if (v >= req + len) {
++			break;
++		}
++		if (strcmp(o, "blksize") == 0) { blk = ms_num(v); has_blk = true; }
++		else if (strcmp(o, "tsize") == 0) { tsize = ms_num(v); has_tsize = true; }
++		else if (strcmp(o, "rsize") == 0) { rsize = ms_num(v); has_rsize = true; }
++		else if (strcmp(o, "seek") == 0) { seek = ms_num(v); has_seek = true; }
++		else if (strcmp(o, "wsize") == 0) { wsize = ms_num(v); has_wsize = true; }
++		else if (strcmp(o, "timeoutms") == 0) { timeout = ms_num(v); has_to = true; }
++		o = v + strlen(v) + 1;
++	}
++	printf("VEUX MPSS: tftp: %s \"%s\" from %u:%#x (blksize %u tsize %u rsize %u seek %u wsize %u)\n",
++	    op == 1 ? "read" : op == 2 ? "write" : "op?", file, node, port, blk, tsize, rsize, seek, wsize);
++	bool rw = strncmp(file, "/readwrite/", 11) == 0;
++	if (op == 2 && rw) {
++		int f = ms_rw_find(file, true);
++		if (f < 0) {
++			ms_tftp_error(node, port, 3, "no room");
++			return;
++		}
++		ms_rw[f].size = has_seek && seek <= ms_rw[f].size ? seek : 0;
++		ms.wx = true;
++		ms.w_node = node;
++		ms.w_port = port;
++		ms.w_file = f;
++		ms.w_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++		ms.w_next = 1;
++		char oack[160];
++		uint32_t o = 2;
++		oack[0] = 0; oack[1] = 6;
++#define WOPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++		if (has_blk) WOPT("blksize", ms.w_blk);
++		if (has_tsize) WOPT("tsize", tsize);
++		if (has_seek) WOPT("seek", ms_rw[f].size);
++		if (has_to) WOPT("timeoutms", timeout);
++#undef WOPT
++		if (o > 2) {
++			ms_send(1, MS_XFER_PORT, node, port, oack, o);
++		} else {
++			uint8_t ack[4] = { 0, 4, 0, 0 };
++			ms_send(1, MS_XFER_PORT, node, port, ack, 4);
++		}
++		return;
++	}
++	if (op != 1) {
++		ms_tftp_error(node, port, 2, rw ? "bad request" : "read only");
++		return;
++	}
++	if (rw) {
++		int f = ms_rw_find(file, false);
++		if (f < 0) {
++			printf("VEUX MPSS: tftp: \"%s\" not written yet\n", file);
++			ms_tftp_error(node, port, 1, "file not found");
++			return;
++		}
++		if (seek > ms_rw[f].size) {
++			seek = ms_rw[f].size;
++		}
++		struct ms_xfer *x = ms_xfer_for(node, port, true);
++		x->on = true;
++		x->final = false;
++		ms.files++;
++		x->node = node;
++		x->port = port;
++		x->ram = f;
++		x->cl = 0;
++		x->size = ms_rw[f].size;
++		x->seek = seek;
++		x->end = has_rsize && rsize < ms_rw[f].size - seek ? seek + rsize : ms_rw[f].size;
++		x->blk = ms_blk(blk);
++		x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++		x->last = 0;
++		strlcpy(x->name, file, sizeof(x->name));
++		char oack[160];
++		uint32_t o = 2;
++		oack[0] = 0; oack[1] = 6;
++#define ROPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++		if (has_blk) ROPT("blksize", x->blk);
++		if (has_tsize) ROPT("tsize", ms_rw[f].size);
++		if (has_rsize) ROPT("rsize", x->end - x->seek);
++		if (has_seek) ROPT("seek", seek);
++		if (has_to) ROPT("timeoutms", timeout);
++		if (has_wsize && wsize) ROPT("wsize", x->win);
++#undef ROPT
++		if (o > 2) {
++			ms_send(1, MS_XFER_PORT, node, port, oack, o);
++		} else {
++			ms_tftp_window(x, 1);
++		}
++		return;
++	}
++	const char *rel = file;
++	if (strncmp(rel, "/readonly/firmware/", 19) == 0) {
++		rel += 19;
++	} else if (strncmp(rel, "/readonly/vendor/firmware/", 26) == 0) {
++		rel += 26;
++	} else if (strncmp(rel, "/readonly/", 10) == 0) {
++		rel += 10;
++	}
++	while (*rel == '/') {
++		rel++;
++	}
++	if (!ms.fat_tried) {
++		ms.fat_tried = true;
++		ms.fat_ok = veux_fat_open("modem_a") == 0;
++	}
++	uint32_t cl = 0, size = 0;
++	if (!ms.fat_ok || veux_fat_lookup(rel, &cl, &size) != 0) {
++		printf("VEUX MPSS: tftp: \"%s\" not in modem_a\n", rel);
++		ms_tftp_error(node, port, 1, "file not found");
++		return;
++	}
++	if (seek > size) {
++		seek = size;
++	}
++	struct ms_xfer *x = ms_xfer_for(node, port, true);
++	x->on = true;
++	x->final = false;
++	ms.files++;
++	x->node = node;
++	x->port = port;
++	x->ram = -1;
++	x->cl = cl;
++	x->size = size;
++	x->seek = seek;
++	x->end = has_rsize && rsize < size - seek ? seek + rsize : size;
++	x->blk = ms_blk(blk);
++	x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++	x->last = 0;
++	strlcpy(x->name, rel, sizeof(x->name));
++	/* OACK with the options asked for, blksize as we take it, tsize the file's */
++	char oack[256];
++	uint32_t o = 2;
++	oack[0] = 0; oack[1] = 6;
++#define OPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++	if (has_blk) OPT("blksize", x->blk);
++	if (has_tsize) OPT("tsize", size);
++	if (has_rsize) OPT("rsize", x->end - x->seek);
++	if (has_seek) OPT("seek", seek);
++	if (has_to) OPT("timeoutms", timeout);
++	if (has_wsize && wsize) OPT("wsize", x->win);
++#undef OPT
++	if (o > 2) {
++		ms_send(1, MS_XFER_PORT, node, port, oack, o);
++	} else {
++		ms_tftp_window(x, 1);
++	}
++}
++
++static void
++ms_tftp_xfer(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len >= 4 && ms.wx && node == ms.w_node && port == ms.w_port) {
++		uint16_t wop = (uint16_t)(p[0] << 8 | p[1]), wblk = (uint16_t)(p[2] << 8 | p[3]);
++		if (wop == 5) {
++			printf("VEUX MPSS: tftp: write %s: the modem ended it (error %u)\n", ms_rw[ms.w_file].name, wblk);
++			ms.wx = false;
++			return;
++		}
++		if (wop == 3) {
++			uint32_t n = len - 4;
++			uint8_t ack[4] = { 0, 4, p[2], p[3] };
++			if (wblk == (uint16_t)ms.w_next) {
++				uint32_t at = ms_rw[ms.w_file].size;
++				if (at + n > MS_RW_MAX) {
++					ms_tftp_error(node, port, 3, "disk full");
++					ms.wx = false;
++					return;
++				}
++				memcpy(ms_rw[ms.w_file].data + at, p + 4, n);
++				ms_rw[ms.w_file].size = at + n;
++				ms.w_next++;
++			}
++			ms_send(1, MS_XFER_PORT, node, port, ack, 4);       /* (an old block again: acknowledged again) */
++			if (n < ms.w_blk && wblk == (uint16_t)(ms.w_next - 1)) {
++				printf("VEUX MPSS: tftp: write %s: %u bytes, in RAM\n", ms_rw[ms.w_file].name, ms_rw[ms.w_file].size);
++				ms.wx = false;
++			}
++			return;
++		}
++	}
++	struct ms_xfer *x = len >= 4 ? ms_xfer_for(node, port, false) : NULL;
++	if (x == NULL) {
++		return;
++	}
++	uint16_t op = (uint16_t)(p[0] << 8 | p[1]), blk = (uint16_t)(p[2] << 8 | p[3]);
++	if (op == 5) {
++		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", x->name, blk);
++		x->on = false;
++		return;
++	}
++	if (op != 4) {
++		return;
++	}
++	/* blocks acknowledged up to blk: on from the next (a window's last, or one lost in it: sent again from there) */
++	uint16_t behind = (uint16_t)((uint16_t)x->last - blk);
++	if (behind > x->win) {
++		return;		/* an old ACK again */
++	}
++	if (behind == 0 && x->last && x->final) {
++		x->on = false;	/* the short last block acknowledged: done */
++		return;
++	}
++	ms_tftp_window(x, x->last - behind + 1);
++}
++
++/*
++ * rmtfs (QMI service 0x0e, version 1): the modem's EFS, as Linux's rmtfs gives it, but blank and in RAM only:
++ * no partition is read or written (modemst1/2, fsg, fsc are never touched). A read of a sector never written
++ * gives zeros; a write is kept in RAM until the phone restarts. The shared buffer (3 MiB, as the vendor DT's
++ * rmtfs_sharedmem) is contiguous kernel memory given to the modem through TrustZone (HLOS, MSS_MSA 15 and NAV 43
++ * read-write: the DT's qcom,vm-nav-path), as Linux qcom_rmtfs_mem does.
++ */
++static const char *const rm_paths[RM_FILES] = {
++	"/boot/modem_fs1", "/boot/modem_fs2", "/boot/modem_fsg", "/boot/modem_fsc", "/boot/modem_fs3",
++};
++static struct {
++	uint8_t *buf;
++	uint64_t pa;
++	bool assigned, failed;
++	uint8_t *file[RM_FILES];
++	uint32_t opens, reads, writes, sectors;
++} rm;
++#define RM_FILE_MAX	(8u << 20)	/* modemst1/2 are 8 MiB (k92) */
++
++static void
++rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err, const void *extra, uint8_t extra_type,
++    uint16_t extra_len)
++{
++	uint8_t r[48];
++	uint32_t off = 7;
++	uint16_t result[2] = { err ? 1 : 0, err };
++	qmi_tlv(r, &off, 2, result, 4);
++	if (extra && !err) {
++		qmi_tlv(r, &off, extra_type, extra, extra_len);
++	}
++	r[0] = 2;
++	memcpy(r + 1, &txn, 2);
++	memcpy(r + 3, &msg, 2);
++	uint16_t body = (uint16_t)(off - 7);
++	memcpy(r + 5, &body, 2);
++	ms_send(1, MS_RMTFS_PORT, node, port, r, off);
++}
++
++/*
++ * modem_fs1 and modem_fs2 from the phone's own modemst1 and modemst2, read once into RAM, as Android's rmt_storage
++ * gives them (the user's permission, 13/12/2026). k89, k91: with both blank the modem read one sector of each, asked
++ * nothing more, and the whole SoC went to crash dump. Read-only: the partitions are never written (the modem's
++ * writes stay in RAM until the phone restarts), and nothing of what is in them is logged, only how much was read.
++ * modem_fsg and modem_fsc stay blank. veuxefs=0: both blank, as before. Read before the modem starts
++ * (veux_rmtfs_prepare): k92 read them at the modem's OPEN, the first one took long (the LUNs' tables searched, 4 MiB
++ * in 64 KiB pieces), the modem sent its OPEN again and then took the whole SoC to crash dump before the answer.
++ */
++int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
++static const char *
++rm_load_efs(uint32_t id)
++{
++	static const char *const parts[2] = { "modemst1", "modemst2" };
++	uint32_t on = 1;
++	PE_parse_boot_argn("veuxefs", &on, sizeof(on));
++	if (!on) {
++		return "blank, in RAM (veuxefs=0)";
++	}
++	uint8_t *f = IOMallocData(RM_FILE_MAX);
++	if (f == NULL) {
++		return "blank, in RAM (no memory for the partition)";
++	}
++	bzero(f, RM_FILE_MAX);
++	uint32_t got = 0;
++	const uint32_t step = 64u << 10;
++	while (got < RM_FILE_MAX && veux_ufs_read_part(parts[id], got, f + got, step) == 0) {
++		got += step;
++	}
++	if (got == 0) {
++		IOFreeData(f, RM_FILE_MAX);
++		printf("VEUX RMTFS: %s: not read, blank\n", parts[id]);
++		return "blank, in RAM (partition not read)";
++	}
++	rm.file[id] = f;
++	printf("VEUX RMTFS: %s: %u KiB read into RAM (read-only: never written back)\n", parts[id], got >> 10);
++	return parts[id][8] == '1' ? "from modemst1, in RAM" : "from modemst2, in RAM";
++}
++
++static void
++rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || p[0] != 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), msg = (uint16_t)(p[3] | p[4] << 8);
++	if (rm.opens + rm.reads + rm.writes < 60) {
++		printf("VEUX RMTFS: request %#x (%u bytes) from %u:%#x\n", msg, len, node, port);
++	}
++	char path[64] = "";
++	uint32_t caller = ~0u, size = 0, niov = 0;
++	uint8_t dir = 0;
++	const uint8_t *iov = NULL;
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint8_t t = p[o];
++		uint16_t l = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		const uint8_t *v = p + o + 3;
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (msg == 1 && t == 1 && l < sizeof(path)) {
++			memcpy(path, v, l);
++			path[l] = 0;
++		} else if (t == 1 && l == 4) {
++			memcpy(&caller, v, 4);
++		} else if (msg == 4 && t == 2 && l == 4) {
++			memcpy(&size, v, 4);
++		} else if (msg == 3 && t == 2 && l == 1) {
++			dir = v[0];
++		} else if (msg == 3 && t == 3 && l >= 1) {
++			niov = v[0];
++			iov = v + 1;
++			if (1 + 12 * niov > l) {
++				niov = (l - 1u) / 12u;
++			}
++		}
++		o += 3u + l;
++	}
++	switch (msg) {
++	case 1: {		/* OPEN */
++		uint32_t id = ~0u;
++		for (uint32_t i = 0; i < RM_FILES; i++) {
++			if (strcmp(path, rm_paths[i]) == 0) {
++				id = i;
++			}
++		}
++		rm.opens++;
++		const char *from = id == ~0u ? "unknown, refused" : "blank, in RAM";
++		if (id < 2) {
++			from = rm.file[id] != NULL ? (id == 0 ? "from modemst1, in RAM" : "from modemst2, in RAM") : "blank, in RAM";
++		}
++		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, from);
++		rm_reply(node, port, txn, msg, id == ~0u ? 0x2e : 0, &id, 0x10, 4);
++		break;
++	}
++	case 2:			/* CLOSE */
++		printf("VEUX RMTFS: close %u\n", caller);
++		rm_reply(node, port, txn, msg, 0, NULL, 0, 0);
++		break;
++	case 4: {		/* ALLOC_BUFF */
++		/* (the buffer is made and given to the modem before it starts, by veux_rmtfs_prepare: never in this poll) */
++		rm.failed = !rm.buf || !rm.assigned;
++		uint64_t addr = rm.pa;
++		printf("VEUX RMTFS: alloc %u bytes for %u: %s\n", size, caller,
++		    rm.failed ? "no buffer" : size > RM_BUF_SIZE ? "too big" : "the shared buffer");
++		rm_reply(node, port, txn, msg, rm.failed || size > RM_BUF_SIZE ? 0x02 : 0, &addr, 0x10, 8);
++		break;
++	}
++	case 3: {		/* RW_IOVEC: direction 0 = the modem reads, 1 = it writes */
++		uint16_t err = 0;
++		if (caller >= RM_FILES || !rm.buf || rm.failed) {
++			err = 0x2e;
++		}
++		for (uint32_t i = 0; i < niov && !err; i++) {
++			uint32_t sec, off, cnt;
++			memcpy(&sec, iov + 12 * i, 4);
++			memcpy(&off, iov + 12 * i + 4, 4);
++			memcpy(&cnt, iov + 12 * i + 8, 4);
++			/*
++			 * phys_offset is the buffer piece's physical address, not an offset into it: Linux's rmtfs subtracts
++			 * the buffer's start (rmtfs_mem_ptr). k88 took it as an offset and refused the modem's first read
++			 * ("fs_rmts_pm.c:996:[5, 6] rmts_read_iovec failed").
++			 */
++			uint64_t from = (uint64_t)sec * 512, n = (uint64_t)cnt * 512;
++			uint64_t rel = (uint64_t)off - rm.pa;     /* (xnu 0043) the whole address: the buffer is below 4 GiB */
++			if ((uint64_t)off < rm.pa || from + n > RM_FILE_MAX || rel + n > RM_BUF_SIZE) {
++				printf("VEUX RMTFS: piece %u: sector %u, address %#x, %u sectors: outside (buffer at %#llx)\n", i, sec,
++				    off, cnt, rm.pa);
++				err = 0x30;
++				break;
++			}
++			off = (uint32_t)rel;
++			uint8_t *f = rm.file[caller];
++			if (dir == 1 && f == NULL && (f = rm.file[caller] = IOMallocData(RM_FILE_MAX)) != NULL) {
++				bzero(f, RM_FILE_MAX);
++			}
++			flush_dcache((vm_offset_t)(rm.buf + off), (unsigned)n, 0);
++			if (dir == 1) {
++				if (f == NULL) {
++					err = 0x02;
++					break;
++				}
++				memcpy(f + from, rm.buf + off, n);
++			} else if (f) {
++				memcpy(rm.buf + off, f + from, n);
++			} else {
++				bzero(rm.buf + off, n);
++			}
++			flush_dcache((vm_offset_t)(rm.buf + off), (unsigned)n, 0);
++			rm.sectors += cnt;
++		}
++		if (dir == 1) {
++			rm.writes++;
++		} else {
++			rm.reads++;
++		}
++		if (rm.reads + rm.writes <= 40 || err) {
++			printf("VEUX RMTFS: %s %s, %u piece(s): %s (reads %u writes %u sectors %u)\n", dir ? "write" : "read",
++			    caller < RM_FILES ? rm_paths[caller] : "?", niov, err ? "refused" : "done", rm.reads, rm.writes, rm.sectors);
++		}
++		rm_reply(node, port, txn, msg, err, NULL, 0, 0);
++		break;
++	}
++	case 5: {		/* GET_DEV_ERROR */
++		uint8_t status = 0;
++		rm_reply(node, port, txn, msg, 0, &status, 0x10, 1);
++		break;
++	}
++	case 7: {
++		/*
++		 * Xiaomi's own request (not in Linux's rmtfs): the single-SIM tag. k86 (0022) read the modem's crash reason
++		 * after our plain success: "rmts_api.c:1579:get single sim tag on RMTS succeeded but single sim tag invalid".
++		 * The phone's vendor rmt_storage (rmt_storage_odm_get_single_sim_tag_cb) answers success and one byte,
++		 * single_sim_tag: 1 when the property ro.miui.singlesim starts with "1", else 2 (its initial value too).
++		 * The veux is dual-SIM and nothing sets that property: 2. Boot-arg veuxsimtag=N sends N instead.
++		 */
++		uint32_t tag = 2;
++		(void)PE_parse_boot_argn("veuxsimtag", &tag, sizeof(tag));
++		uint8_t t8 = (uint8_t)tag;
++		printf("VEUX RMTFS: request 0x7 (single-SIM tag) from %u:%#x (caller %u): answered %u\n", node, port, caller, t8);
++		rm_reply(node, port, txn, msg, 0, &t8, 0x10, 1);
++		break;
++	}
++	default:
++		/*
++		 * Linux's rmtfs (linux-msm/rmtfs) handles 1 to 5 and logs anything else without an answer. k76: the modem sent
++		 * 0x7 (14 bytes: one 4-byte TLV, the caller) after ALLOC_BUFF, got QMI_ERR_NOT_SUPPORTED from us, and stopped.
++		 */
++		printf("VEUX RMTFS: message %#x (%u bytes) from %u:%#x: not one rmtfs knows, left unanswered as Linux's rmtfs does\n",
++		    msg, len, node, port);
++		break;
++	}
++}
++
++/* The rmtfs buffer, made and given to the modem from the modem's start thread (k75: the poll thread stopped for
++ * good right after offering rmtfs, with no rmtfs line: making it there is suspected). */
++bool veux_rmtfs_prepare(void);
++extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * (xnu 0043) The shared buffer below 4 GiB. The modem gives its pieces' addresses (RW_IOVEC phys_offset) in 32 bits:
++ * k89-k96 had the buffer from veux_gpu_alloc, at 0x1_079x_xxxx, the modem's addresses were its low 32 bits, our check
++ * compared only those, and the modem read and wrote at 0x079x_xxxx -- elsewhere -- right after its first reads: the SoC
++ * in crash dump with the EFS blank (k89, k91) or real (k93, k96) alike. IOMallocContiguous with a physical address
++ * gives memory under 4 GiB; if it has none, a fixed piece of the low bank that the kernel does not use (Linux's
++ * System RAM c5100000-f5bfffff; our kernel's RAM starts at 0xd0400000): veuxrmtfspa=ADDR, default 0xc6000000, 0: none.
++ */
++static uint8_t *
++rm_low_buffer(uint64_t *pa)
++{
++	uint64_t p = 0;
++	uint8_t *v = (uint8_t *)IOMallocContiguous(RM_BUF_SIZE, 0x1000, &p);
++	if (v != NULL && p != 0 && p + RM_BUF_SIZE <= 0x100000000ull) {
++		*pa = p;
++		printf("VEUX RMTFS: buffer from IOMallocContiguous, below 4 GiB\n");
++		return v;
++	}
++	printf("VEUX RMTFS: IOMallocContiguous: %s\n", v == NULL ? "no memory below 4 GiB" : "above 4 GiB");
++	uint64_t fixed = 0xc6000000ull;
++	(void)PE_parse_boot_argn("veuxrmtfspa", &fixed, sizeof(fixed));
++	if (fixed == 0 || (fixed & 0xfffull) || fixed + RM_BUF_SIZE > 0x100000000ull) {
++		return NULL;
++	}
++	v = (uint8_t *)ml_io_map_wcomb((vm_offset_t)fixed, RM_BUF_SIZE);
++	if (v == NULL) {
++		return NULL;
++	}
++	*pa = fixed;
++	printf("VEUX RMTFS: buffer at the fixed %#llx (write-combined)\n", (unsigned long long)fixed);
++	return v;
++}
++
++bool
++veux_rmtfs_prepare(void)
++{
++	for (uint32_t i = 0; i < 2; i++) {
++		if (rm.file[i] == NULL) {
++			(void)rm_load_efs(i);
++		}
++	}
++	printf("VEUX RMTFS: allocating the %u-byte shared buffer\n", RM_BUF_SIZE);
++	rm.buf = rm_low_buffer(&rm.pa);
++	if (rm.buf == NULL) {
++		printf("VEUX RMTFS: no contiguous buffer below 4 GiB\n");
++		return false;
++	}
++	bzero(rm.buf, RM_BUF_SIZE);
++	flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
++	printf("VEUX RMTFS: buffer at %#llx, asking TrustZone to share it with the modem\n", (unsigned long long)rm.pa);
++	static const uint32_t vms[3] = { 3, 15, 43 };
++	rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
++	printf("VEUX RMTFS: buffer %s\n", rm.assigned ? "shared" : "NOT shared");
++	return true;
++}
++
++/* DATA from the modem to one of our ports */
++/*
++ * (step 22) WLFW, the WLAN firmware's QMI control service (0x45), which the modem's WLAN domain publishes once it has
++ * loaded wlanmdsp.mbn over TFTP. Driven as Linux ath10k qmi.c does for WCN3990 (and the Pixel 3 port,
++ * andyleenz/pixel3-ios 0168, on the same iOS 16.7.16): indications, host caps, MSA info and the MSA region given to the
++ * modem and the WLAN VMs, MSA ready, capabilities, the board data, cal report; on FW READY the copy-engine config
++ * (ath10k snoc.c, WCN3990) and mission mode. Then the radio (copy engines, HTC, WMI) is next: not here.
++ * SM6375 (vendor DT qcom,icnss@C800000, mainline wifi@c800000): the MSA region is 0x86500000, 2 MiB, no-map (outside
++ * XNU's RAM), with fixed permissions (qcom,msa-fixed-perm); host caps are 32-bit (no 8-bit quirk); its
++ * rails are already on (veux_rpmglink.c votes them with Bluetooth's). The board data is read from modem_a, as the
++ * phone's icnss names it: bdwlan.bin (board 0xff), bdwlan.bXX (below 0xff), bdwlan.XXX; never copied elsewhere.
++ * Only with veuxwlan=1 (default off): without it WLFW's arrival is only logged.
++ */
++#define MS_WLFW_PORT	0x4014u	/* (step 26) was 0x4013, rmtfs's port: every rmtfs request went to WLFW (k103-k104) */
++#define WL_MSA_PA	0x86500000ull
++#define WL_MSA_SIZE	0x200000u
++#define WL_BDF_SEG	3072u		/* fits one ms_send packet (MS_BLK_MAX) with the QMI header */
++enum {
++	WL_MAC_ADDR = 0x33,		/* (step 36) */
++	WL_IND_REGISTER = 0x20, WL_FW_READY_IND = 0x21, WL_WLAN_MODE = 0x22, WL_WLAN_CFG = 0x23, WL_CAP = 0x24,
++	WL_BDF_DOWNLOAD = 0x25, WL_CAL_REPORT = 0x26, WL_MSA_READY_IND = 0x2b, WL_PIN_RESULT_IND = 0x2c,
++	WL_MSA_INFO = 0x2d, WL_MSA_READY = 0x2e, WL_HOST_CAP = 0x34, WL_FW_INIT_DONE_IND = 0x38,
++};
++static struct {
++	uint32_t node, port, on, board, bdf_cl, bdf_size, bdf_off, seg;
++	int stage;			/* the request whose answer we wait for (0: none; -1: stopped) */
++	bool seen, fw_ready, msa_ready, cfg_sent, host8;
++	uint16_t txn;
++	uint32_t t0;
++	char bdf[20];
++} wl;
++
++/* ath10k snoc.c target_ce_config_wlan: pipe, dir, nentries, nbytes_max, flags */
++static const uint32_t wl_ce[12][5] = {
++	{ 0, 2, 32, 2048, 0 }, { 1, 1, 32, 2048, 0 }, { 2, 1, 64, 2048, 0 }, { 3, 2, 32, 2048, 0 },
++	{ 4, 2, 256, 256, 8 }, { 5, 2, 1024, 64, 8 }, { 6, 3, 32, 16384, 0 }, { 7, 4, 0, 0, 8 },
++	{ 8, 1, 32, 2048, 0 }, { 9, 1, 32, 2048, 0 }, { 10, 1, 32, 2048, 0 }, { 11, 1, 32, 2048, 0 },
++};
++/* target_service_to_ce_map_wlan: service, dir, pipe (with the zero entry, as ath10k sends it) */
++static const uint32_t wl_svc[21][3] = {
++	{ 0x104, 2, 3 }, { 0x104, 1, 2 }, { 0x102, 2, 3 }, { 0x102, 1, 2 }, { 0x101, 2, 3 }, { 0x101, 1, 2 },
++	{ 0x103, 2, 3 }, { 0x103, 1, 2 }, { 0x100, 2, 3 }, { 0x100, 1, 2 }, { 0x001, 2, 0 }, { 0x001, 1, 2 },
++	{ 0xfe00, 2, 0 }, { 0xfe00, 1, 2 }, { 0x300, 2, 4 }, { 0x300, 1, 1 }, { 0xfe00, 2, 5 }, { 0x301, 1, 9 },
++	{ 0x302, 1, 10 }, { 0x600, 1, 11 }, { 0, 0, 0 },
++};
++/* target_shadow_reg_cfg_map: ce, register offset */
++static const uint16_t wl_shadow[12][2] = {
++	{ 0, 0x3c }, { 3, 0x3c }, { 4, 0x3c }, { 5, 0x3c }, { 7, 0x3c }, { 1, 0x40 },
++	{ 2, 0x40 }, { 7, 0x40 }, { 8, 0x40 }, { 9, 0x40 }, { 10, 0x40 }, { 11, 0x40 },
++};
++
++static uint8_t wl_q[3200 + 64];
++static uint32_t wl_n;
++
++static void
++wl_begin(uint16_t id)
++{
++	wl_q[0] = 0;			/* request */
++	memcpy(wl_q + 3, &id, 2);
++	wl_n = 7;
++}
++
++static void
++wl_tlv(uint8_t t, const void *v, uint16_t len)
++{
++	if (wl_n + 3u + len > sizeof(wl_q)) {
++		wl_n = sizeof(wl_q) + 1;
++		return;
++	}
++	qmi_tlv(wl_q, &wl_n, t, v, len);
++}
++
++static void
++wl_u8(uint8_t t, uint8_t v)
++{
++	wl_tlv(t, &v, 1);
++}
++
++static void
++wl_u32(uint8_t t, uint32_t v)
++{
++	wl_tlv(t, &v, 4);
++}
++
++static void
++wl_send(void)
++{
++	uint16_t id, len = (uint16_t)(wl_n - 7);
++	memcpy(&id, wl_q + 3, 2);
++	if (wl_n > sizeof(wl_q)) {
++		printf("VEUX WLFW: request %#x too big: stopping\n", id);
++		wl.stage = -1;
++		return;
++	}
++	wl.txn++;
++	memcpy(wl_q + 1, &wl.txn, 2);
++	memcpy(wl_q + 5, &len, 2);
++	wl.stage = id;
++	ms_send(1, MS_WLFW_PORT, wl.node, wl.port, wl_q, wl_n);
++}
++
++/* a TLV of a QMI message (after its 7-byte header), or NULL */
++static const uint8_t *
++wl_get(const uint8_t *p, uint32_t len, uint8_t type, uint16_t *l)
++{
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint16_t tl = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		if (o + 3 + tl > len) {
++			break;
++		}
++		if (p[o] == type) {
++			*l = tl;
++			return p + o + 3;
++		}
++		o += 3u + tl;
++	}
++	return NULL;
++}
++
++static void wl_bdf_segment(void);
++
++/* the board data file icnss would load for this board id, from modem_a */
++static bool
++wl_bdf_find(void)
++{
++	char name[40];
++	if (!ms.fat_tried) {
++		ms.fat_tried = true;
++		ms.fat_ok = veux_fat_open("modem_a") == 0;
++	}
++	if (wl.board == 0xff) {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.bin");
++	} else if (wl.board < 0xff) {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.b%02x", wl.board);
++	} else {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.%03x", wl.board & 0xfff);
++	}
++	for (int k = 0; k < 2; k++) {
++		snprintf(name, sizeof(name), "image/%s", wl.bdf);
++		if (ms.fat_ok && veux_fat_lookup(name, &wl.bdf_cl, &wl.bdf_size) == 0 && wl.bdf_size > 0) {
++			printf("VEUX WLFW: board %#x: board data %s, %u bytes (modem_a)\n", wl.board, name, wl.bdf_size);
++			return true;
++		}
++		printf("VEUX WLFW: board %#x: no %s in modem_a%s\n", wl.board, name, k == 0 ? ", trying bdwlan.bin" : "");
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.bin");
++	}
++	return false;
++}
++
++static void
++wl_bdf_segment(void)
++{
++	static uint8_t data[2 + WL_BDF_SEG];
++	uint32_t left = wl.bdf_size - wl.bdf_off;
++	uint16_t chunk = (uint16_t)(left < WL_BDF_SEG ? left : WL_BDF_SEG);
++	bool end = wl.bdf_off + chunk >= wl.bdf_size;
++	if (veux_fat_read(wl.bdf_cl, wl.bdf_size, wl.bdf_off, data + 2, chunk)) {
++		printf("VEUX WLFW: board data read error at %u: stopping\n", wl.bdf_off);
++		wl.stage = -1;
++		return;
++	}
++	memcpy(data, &chunk, 2);
++	wl_begin(WL_BDF_DOWNLOAD);
++	wl_u8(0x01, 1);				/* valid */
++	wl_u32(0x10, 0);			/* file_id */
++	wl_u32(0x11, wl.bdf_size);		/* total_size */
++	wl_u32(0x12, wl.seg);			/* seg_id */
++	wl_tlv(0x13, data, (uint16_t)(2 + chunk));
++	wl_u8(0x14, end);			/* end */
++	wl.bdf_off += chunk;
++	wl.seg++;
++	wl_send();
++}
++
++static void
++wl_config(void)
++{
++	uint8_t b[1 + 20 * 21];
++	wl_begin(WL_WLAN_CFG);			/* (no host version, as ath10k) */
++	b[0] = 12;
++	for (int i = 0; i < 12; i++) {
++		memcpy(b + 1 + 20 * i, wl_ce[i], 20);
++	}
++	wl_tlv(0x11, b, 1 + 20 * 12);
++	b[0] = 21;
++	for (int i = 0; i < 21; i++) {
++		memcpy(b + 1 + 12 * i, wl_svc[i], 12);
++	}
++	wl_tlv(0x12, b, 1 + 12 * 21);
++	b[0] = 12;
++	for (int i = 0; i < 12; i++) {
++		memcpy(b + 1 + 4 * i, wl_shadow[i], 4);
++	}
++	wl_tlv(0x13, b, 1 + 4 * 12);
++	wl.cfg_sent = true;
++	wl_send();
++}
++
++static void
++wl_host_cap(void)
++{
++	wl_begin(WL_HOST_CAP);
++	if (wl.host8) {
++		wl_u8(0x10, 0);			/* daemon_support, one byte (ath10k's snoc-host-cap-8bit-quirk) */
++	} else {
++		wl_u32(0x10, 0);		/* daemon_support, ath10k's wlfw_host_cap_req_msg_v01 */
++	}
++	wl_send();
++}
++
++/*
++ * (step 27) servreg notifier (QMI service 0x42) client, as Linux's pdr_interface does for ath10k/icnss: register as
++ * a listener for msm/modem/root_pd and msm/modem/wlan_pd and log every state change. On k106 the modem took its EFS
++ * and configuration and then never asked for wlanmdsp.mbn nor queried our locator: the WLAN domain may only start
++ * once someone listens for it. Requests only; nothing is written anywhere.
++ */
++#define MS_SRN_PORT	0x4015u
++static struct {
++	uint32_t node, port;
++	uint16_t txn;
++	unsigned sent;
++} srn;
++static const char *const srn_paths[] = { "msm/modem/root_pd", "msm/modem/wlan_pd" };
++
++static const char *
++srn_state(uint32_t v)
++{
++	return v == 0x1fffffffu ? "UP" : v == 0x0fffffffu ? "DOWN" : v == 0x7fffffffu ? "UNINIT" : "?";
++}
++
++static void
++srn_request(uint16_t id, const char *path, int enable, int txn_ack)
++{
++	uint8_t q[128];
++	uint32_t n = 7;
++	uint16_t len;
++	q[0] = 0;
++	srn.txn++;
++	memcpy(q + 1, &srn.txn, 2);
++	memcpy(q + 3, &id, 2);
++	if (enable >= 0) {
++		uint8_t e = (uint8_t)enable;
++		qmi_tlv(q, &n, 0x01, &e, 1);
++		qmi_tlv(q, &n, 0x02, path, (uint16_t)strlen(path));
++	} else {
++		uint16_t t = (uint16_t)txn_ack;
++		qmi_tlv(q, &n, 0x01, path, (uint16_t)strlen(path));
++		qmi_tlv(q, &n, 0x02, &t, 2);
++	}
++	len = (uint16_t)(n - 7);
++	memcpy(q + 5, &len, 2);
++	ms_send(1, MS_SRN_PORT, srn.node, srn.port, q, n);
++}
++
++static void
++srn_found(uint32_t node, uint32_t port)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("veuxwlan", &on, sizeof(on));
++	if (!on || srn.port) {
++		return;
++	}
++	srn.node = node;
++	srn.port = port;
++	printf("VEUX SRN: servreg notifier at %u:%#x: listening for %s and %s\n", node, port, srn_paths[0], srn_paths[1]);
++	srn_request(0x20, srn_paths[0], 1, 0);
++}
++
++static void
++srn_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7) {
++		return;
++	}
++	uint16_t id, mlen;
++	memcpy(&id, p + 3, 2);
++	memcpy(&mlen, p + 5, 2);
++	uint32_t off = 7, state = 0;
++	uint16_t res = 0xffff, err = 0, txn = 0;
++	char path[72] = "";
++	bool has_state = false;
++	while (off + 3 <= len && off + 3 <= 7u + mlen) {
++		uint8_t t = p[off];
++		uint16_t l;
++		memcpy(&l, p + off + 1, 2);
++		const uint8_t *v = p + off + 3;
++		if (off + 3 + l > len) {
++			break;
++		}
++		if (id == 0x20 && t == 0x02 && l >= 4) {
++			memcpy(&res, v, 2);
++			memcpy(&err, v + 2, 2);
++		} else if ((id == 0x20 && t == 0x10 && l >= 4) || (id == 0x22 && t == 0x01 && l >= 4)) {
++			memcpy(&state, v, 4);
++			has_state = true;
++		} else if (id == 0x22 && t == 0x02) {
++			uint16_t k = l < sizeof(path) - 1 ? l : sizeof(path) - 1;
++			memcpy(path, v, k);
++			path[k] = 0;
++		} else if (id == 0x22 && t == 0x03 && l >= 2) {
++			memcpy(&txn, v, 2);
++		}
++		off += 3u + l;
++	}
++	if (id == 0x20) {
++		const char *what = srn.sent < 2 ? srn_paths[srn.sent] : "?";
++		printf("VEUX SRN: listener for %s: result %u error %u, state %s (%#x)\n", what, res, err,
++		    has_state ? srn_state(state) : "not given", state);
++		srn.sent++;
++		if (srn.sent == 1) {
++			srn_request(0x20, srn_paths[1], 1, 0);
++		}
++	} else if (id == 0x22) {
++		printf("VEUX SRN: %s is now %s (%#x)\n", path, srn_state(state), state);
++		srn_request(0x23, path, -1, txn);	/* the ack the modem waits for before going on */
++	} else if (id == 0x23) {
++		/* ack's answer */
++	} else {
++		printf("VEUX SRN: message %#x (%u bytes)\n", id, len);
++	}
++}
++
++static void
++wl_found(uint32_t node, uint32_t port)
++{
++	if (wl.seen) {
++		return;
++	}
++	wl.seen = true;
++	wl.node = node;
++	wl.port = port;
++	(void)PE_parse_boot_argn("veuxwlan", &wl.on, sizeof(wl.on));
++	printf("VEUX WLFW: t=%u ms: the WLAN firmware's service is up at %u:%#x%s\n", gl.ms, node, port,
++	    wl.on ? ": starting" : " (veuxwlan=1 drives it)");
++	if (!wl.on) {
++		return;
++	}
++	wl.t0 = gl.ms;
++	{
++		/* (step 36) veuxwlan=2: the WLAN stream's path through the apps SMMU, before the chip is brought up */
++		extern bool veux_wlan_prepare(void);
++		(void)veux_wlan_prepare();
++	}
++	wl_begin(WL_IND_REGISTER);
++	wl_u8(0x10, 1);				/* fw_ready_enable */
++	wl_u8(0x13, 1);				/* msa_ready_enable */
++	wl_u8(0x14, 1);				/* pin_connect_result_enable */
++	wl_u32(0x15, 0x4b4e454c);		/* client_id, ath10k's */
++	wl_send();
++}
++
++static void
++wl_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || !wl.on || wl.stage < 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), id = (uint16_t)(p[3] | p[4] << 8), l = 0;
++	const uint8_t *v;
++	if (p[0] == 4) {			/* indication */
++		if (id == WL_FW_READY_IND) {
++			printf("VEUX WLFW: +%u ms: < FW READY\n", gl.ms - wl.t0);
++			wl.fw_ready = true;
++			if (wl.stage == 0 && !wl.cfg_sent) {
++				wl_config();
++			}
++		} else if (id == WL_MSA_READY_IND) {
++			printf("VEUX WLFW: +%u ms: < MSA READY\n", gl.ms - wl.t0);
++			wl.msa_ready = true;
++		} else if (id == WL_FW_INIT_DONE_IND) {
++			printf("VEUX WLFW: +%u ms: < FW INIT DONE\n", gl.ms - wl.t0);
++		} else if (id == WL_PIN_RESULT_IND) {
++			printf("VEUX WLFW: < pin connect result (%u bytes)\n", len);
++		} else {
++			printf("VEUX WLFW: < indication %#x (%u bytes)\n", id, len);
++		}
++		return;
++	}
++	if (p[0] != 2 || txn != wl.txn || id != wl.stage) {
++		return;
++	}
++	uint16_t res[2] = { 0, 0 };
++	if ((v = wl_get(p, len, 0x02, &l)) != NULL && l >= 4) {
++		memcpy(res, v, 4);
++	}
++	if (res[0] && !(id == WL_HOST_CAP && (res[1] == 0x5e || !wl.host8)) && !(id == WL_CAL_REPORT) && !(id == WL_MAC_ADDR) &&
++	    !(id == WL_BDF_DOWNLOAD && wl.bdf_off >= wl.bdf_size)) {
++		printf("VEUX WLFW: +%u ms: request %#x -> result %u error %#x: stopping\n", gl.ms - wl.t0, id, res[0], res[1]);
++		wl.stage = -1;
++		return;
++	}
++	wl.stage = 0;
++	switch (id) {
++	case WL_IND_REGISTER: {
++		uint64_t st = 0;
++		if ((v = wl_get(p, len, 0x10, &l)) != NULL && l >= 8) {
++			memcpy(&st, v, 8);
++		}
++		printf("VEUX WLFW: +%u ms: registered for indications, fw status %#llx\n", gl.ms - wl.t0, st);
++		wl.fw_ready = (st & 2) != 0;
++		if (wl.fw_ready) {
++			wl_begin(WL_CAP);
++			wl_send();
++		} else {
++			wl_host_cap();
++		}
++		break;
++	}
++	case WL_HOST_CAP:
++		if (res[0] && !wl.host8 && res[1] != 0x5e) {
++			printf("VEUX WLFW: host cap (32-bit) -> error %#x: again with one byte\n", res[1]);
++			wl.host8 = true;
++			wl_host_cap();
++			break;
++		}
++		printf("VEUX WLFW: +%u ms: host cap %s\n", gl.ms - wl.t0, res[0] ? "not supported" : "taken");
++		wl_begin(WL_MSA_INFO);
++		{
++			uint64_t pa = WL_MSA_PA;
++			wl_tlv(0x01, &pa, 8);
++		}
++		wl_u32(0x02, WL_MSA_SIZE);
++		wl_send();
++		break;
++	case WL_MSA_INFO: {
++		v = wl_get(p, len, 0x03, &l);
++		unsigned nreg = v && l ? v[0] : 0;
++		for (unsigned i = 0; i < nreg && 1 + 13 * (i + 1) <= l; i++) {
++			uint64_t a;
++			uint32_t sz;
++			memcpy(&a, v + 1 + 13 * i, 8);
++			memcpy(&sz, v + 1 + 13 * i + 8, 4);
++			bool secure = v[1 + 13 * i + 12] != 0;
++			printf("VEUX WLFW: MSA region %u: %#llx+%#x%s\n", i, a, sz, secure ? " secure" : "");
++			if (a < WL_MSA_PA || a + sz > WL_MSA_PA + WL_MSA_SIZE) {
++				printf("VEUX WLFW: MSA region outside %#llx+%#x: stopping\n", WL_MSA_PA, WL_MSA_SIZE);
++				wl.stage = -1;
++				return;
++			}
++			/*
++			 * Mainline's sm6375.dtsi marks the Wi-Fi node qcom,msa-fixed-perm: TrustZone holds the MSA region's
++			 * permissions, and ath10k does not assign it. veuxwlanmsa=1 assigns it anyway (HLOS -> MSS_MSA 15,
++			 * WLAN 0x18, WLAN_CE 0x19 unless secure), as on SDM845.
++			 */
++			uint32_t assign = 0;
++			(void)PE_parse_boot_argn("veuxwlanmsa", &assign, sizeof(assign));
++			if (assign) {
++				static const uint32_t vms[3] = { 15, 0x18, 0x19 };
++				IOSleep(20);	/* ath10k: an XPU update right after the reply can crash some SoCs */
++				if (veux_scm_assign(a, sz, vms, secure ? 2 : 3) != 0) {
++					printf("VEUX WLFW: MSA region %u not assigned: going on\n", i);
++				}
++			}
++		}
++		wl_begin(WL_MSA_READY);
++		wl_send();
++		break;
++	}
++	case WL_MSA_READY:
++		printf("VEUX WLFW: +%u ms: MSA ready taken\n", gl.ms - wl.t0);
++		wl_begin(WL_CAP);
++		wl_send();
++		break;
++	case WL_CAP: {
++		uint32_t chip[2] = { 0, 0 }, soc = 0, fwv = 0;
++		char build[132] = "";
++		if ((v = wl_get(p, len, 0x10, &l)) != NULL && l >= 8) {
++			memcpy(chip, v, 8);
++		}
++		if ((v = wl_get(p, len, 0x11, &l)) != NULL && l >= 4) {
++			memcpy(&wl.board, v, 4);
++		} else {
++			wl.board = 0xff;
++		}
++		if ((v = wl_get(p, len, 0x12, &l)) != NULL && l >= 4) {
++			memcpy(&soc, v, 4);
++		}
++		if ((v = wl_get(p, len, 0x13, &l)) != NULL && l >= 4) {
++			memcpy(&fwv, v, 4);
++		}
++		if ((v = wl_get(p, len, 0x14, &l)) != NULL && l) {
++			memcpy(build, v, l < sizeof(build) - 1 ? l : sizeof(build) - 1);
++		}
++		printf("VEUX WLFW: +%u ms: chip %#x family %#x board %#x soc %#x fw %#x \"%s\"\n", gl.ms - wl.t0, chip[0],
++		    chip[1], wl.board, soc, fwv, build);
++		if (wl.fw_ready) {
++			wl_config();
++		} else if (!wl_bdf_find()) {
++			wl.stage = -1;
++		} else {
++			wl.bdf_off = 0;
++			wl.seg = 0;
++			wl_bdf_segment();
++		}
++		break;
++	}
++	case WL_BDF_DOWNLOAD:
++		if (wl.bdf_off < wl.bdf_size) {
++			wl_bdf_segment();
++			break;
++		}
++		printf("VEUX WLFW: +%u ms: board data sent, %u bytes in %u segments%s\n", gl.ms - wl.t0, wl.bdf_size, wl.seg,
++		    res[0] ? " (the last answered an error, as ath10k allows)" : "");
++		{
++			/*
++			 * (step 36) The WCN3990 has no address of its own (on the Pixel 3 WMI READY says all zeros); cnss-daemon
++			 * sends one here, before the cal report: a locally administered one (veux_wlan.c), with the radio on.
++			 */
++			int lvl = 0;
++			(void)PE_parse_boot_argn("veuxwlan", &lvl, sizeof(lvl));
++			if (lvl >= 2) {
++				extern const uint8_t *veux_wlan_mac(void);
++				wl_begin(WL_MAC_ADDR);
++				wl_tlv(0x10, veux_wlan_mac(), 6);
++				wl_send();
++				break;
++			}
++		}
++		/* FALLTHROUGH */
++	case WL_MAC_ADDR:
++		if (wl.stage == WL_MAC_ADDR) {
++			printf("VEUX WLFW: +%u ms: mac address %s\n", gl.ms - wl.t0, res[0] ? "refused" : "taken");
++		}
++		wl_begin(WL_CAL_REPORT);
++		wl_u8(0x01, 0);			/* meta_data[]: none */
++		wl_send();
++		break;
++	case WL_CAL_REPORT:
++		printf("VEUX WLFW: +%u ms: cal report %s; waiting for FW READY\n", gl.ms - wl.t0, res[0] ? "refused" : "taken");
++		if (wl.fw_ready && !wl.cfg_sent) {
++			wl_config();
++		}
++		break;
++	case WL_WLAN_CFG:
++		wl_begin(WL_WLAN_MODE);
++		wl_u32(0x01, 0);		/* mission */
++		wl_u8(0x10, 0);			/* hw_debug */
++		wl_send();
++		break;
++	case WL_WLAN_MODE:
++		printf("VEUX WLFW: +%u ms: copy-engine config taken, mission mode on: the radio is next\n", gl.ms - wl.t0);
++		{
++			extern void veux_wlan_radio_start(void);
++			veux_wlan_radio_start();        /* (step 36) veuxwlan=2 */
++		}
++		break;
++	}
++}
++
++static bool
++ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
++{
++	if (dst_port == MS_SRN_PORT) {
++		srn_rx(p, len);
++		return true;
++	}
++	if (dst_port == MS_WLFW_PORT) {
++		(void)node;
++		(void)src_port;
++		wl_rx(p, len);
++		return true;
++	}
++	if (dst_port == MS_LOC_PORT) {
++		ms_locator(node, src_port, p, len);
++	} else if (dst_port == MS_TFTP_PORT) {
++		ms_tftp_request(node, src_port, p, len);
++	} else if (dst_port == MS_XFER_PORT) {
++		ms_tftp_xfer(node, src_port, p, len);
++	} else if (dst_port == MS_RMTFS_PORT) {
++		rm_request(node, src_port, p, len);
++	} else {
++		return false;
++	}
++	return true;
++}
++
++static void
++ms_poll(void)
++{
++	while (ms.q_count && gl_send(ms.q[ms.q_head], ms.q_len[ms.q_head])) {
++		ms.q_head = (ms.q_head + 1) % 4;
++		ms.q_count--;
++	}
++	if (ms.announced < 3 && ms.q_count == 0) {
++		if (ms.announced == 0) {
++			/*
++			 * servreg locator. (step 30) The QRTR instance is version | instance << 8 with Linux's SERVREG_QMI_VERSION
++			 * 0x101: 0x101 (Linux's pd-mapper, and the SM7150 port, whose modem then asked where "wlan/fw" runs). We
++			 * said 0x1: the modem never asked us anything (k98-k107) and its WLAN domain stayed UNINIT (k107).
++			 */
++			ms_announce(0x40, 0x101, MS_LOC_PORT);
++		} else if (ms.announced == 1) {
++			ms_announce(0xe, 0x1, MS_RMTFS_PORT);		/* rmtfs, version 1 instance 0 */
++		} else {
++			ms_announce(0x1000, 0x1, MS_TFTP_PORT);		/* TFTP, version 1 instance 0 */
++			printf("VEUX MPSS: t=%u ms: servreg locator, rmtfs and TFTP offered to the modem (remote intents:", gl.ms);
++			for (unsigned k = 0; k < gl.ri_count && k < 8; k++) {
++				printf(" %u", gl.ri[k].size);
++			}
++			printf(")\n");
++		}
++		ms.announced++;
++	}
++}
++
++static void sns_rx(const uint8_t *p, uint32_t len);
++static uint32_t sns_node, sns_port;
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++	if (len >= 32 && *(const uint32_t *)p == 1) {
++		const uint32_t *h = (const uint32_t *)p;
++		type = h[1]; src_node = h[2]; src_port = h[3]; confirm = h[4]; size = h[5]; dst_port = h[7];
++		hlen = 32;
++		gl.q_ver = 1;
++	} else if (len >= 16 && p[0] == 2) {
++		type = p[1]; confirm = p[2] & 1; size = *(const uint32_t *)(p + 4);
++		src_node = *(const uint16_t *)(p + 8); src_port = *(const uint16_t *)(p + 10);
++		dst_port = *(const uint16_t *)(p + 14);
++		src_port = src_port == 0xfffe ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xfffe ? QRTR_PORT_CTRL : dst_port;
++		hlen = 16u + p[3] * 4u;
++		gl.q_ver = 2;
++	} else {
++		printf("VEUX QRTR: %s: t=%u ms: bad packet, %u bytes\n", gl.label, gl.ms, len);
++		return;
++	}
++	const uint32_t *c = (const uint32_t *)(p + hlen);
++	switch (type) {
++	case 2:	/* HELLO */
++		gl.q_node = src_node;
++		gl.q_hello_rx = true;
++		gl.q_hello_sent = false;
++		printf("VEUX QRTR: %s: t=%u ms: v%u HELLO from node %u\n", gl.label, gl.ms, gl.q_ver, src_node);
++		break;
++	case 4:	/* NEW_SERVER: service, instance, node, port */
++		if (hlen + 20 <= len && c[1] != 0) {
++			gl.services++;
++			printf("VEUX QRTR: %s: t=%u ms: service %#x instance %#x at node %u port %#x%s\n", gl.label, gl.ms, c[1], c[2], c[3],
++			    c[4], c[1] == 0x190 ? " (sensors)" : c[1] == 0x45 ? " (WLFW: Wi-Fi)" : c[1] == 0xe ? " (rmtfs)" : "");
++			if (c[1] == 0x45 && glc == &gl_edges[1]) {
++				wl_found(c[3], c[4]);		/* (step 22) */
++			}
++			if (c[1] == 0x42 && glc == &gl_edges[1]) {
++				srn_found(c[3], c[4]);		/* (step 27) */
++			}
++			if (c[1] == 0x190 && !sns_port && glc == &gl_edges[0]) {
++				sns_node = c[3];
++				sns_port = c[4];
++			}
++		}
++		break;
++	case 1:	/* DATA */
++		if (confirm) {
++			uint32_t r[5] = { 7, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(7, dst_port, src_node, src_port, r, sizeof(r));
++		}
++		if (glc == &gl_edges[1] && hlen + size <= len && ms_rx(src_node, src_port, dst_port, p + hlen, size)) {
++			break;
++		}
++		if (glc == &gl_edges[0] && src_port == sns_port && src_node == sns_node && hlen + size <= len) {
++			sns_rx(p + hlen, size);
++		} else {
++			printf("VEUX QRTR: %s: t=%u ms: data %u bytes from %u:%#x to port %#x\n", gl.label, gl.ms, size, src_node, src_port, dst_port);
++		}
++		break;
++	default:
++		printf("VEUX QRTR: %s: t=%u ms: control type %u from node %u\n", gl.label, gl.ms, type, src_node);
++		break;
++	}
++}
++
++/*
++ * (veux, step 26) The audio DSP's APR channel, "apr_audio_svc", on the ADSP edge, as a second GLINK channel (our lcid
++ * 2) beside IPCRTR, with its own intents and reassembly. Only with veuxaudio=1. The first step only asks the DSP's
++ * core service whether it is ready (AVCS_CMD_ADSP_EVENT_GET_STATE) and its framework version, as the Pixel 3 port's
++ * bsnd_apr_core_ready does (andyleenz/pixel3-ios 0187, MIT; the opcodes from Linux's q6core): the speaker path
++ * (AFE, ASM, ADM, the amplifiers) comes next.
++ */
++#define APR_LCID	2
++#define APR_HDR_SIZE	20u
++static struct {
++	int on;                 /* -1: not read yet */
++	uint32_t rcid;
++	bool remote_open, open_sent, open_acked, asked;
++	struct { uint32_t id, size; bool used; } ri[16];
++	unsigned ri_count;
++	uint8_t asm_buf[4096];
++	uint32_t asm_len;
++	uint32_t token, replies;
++} apr = { .on = -1 };
++
++static bool
++apr_enabled(void)
++{
++	if (apr.on < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("veuxaudio", &v, sizeof(v));
++		apr.on = v ? 1 : 0;
++	}
++	return apr.on == 1 && strcmp(gl.label, "adsp") == 0;
++}
++
++static void
++apr_intents(uint32_t count, uint32_t size)
++{
++	struct { struct gl_msg m; uint32_t pair[2 * 4]; } __attribute__((packed)) m;
++	bzero(&m, sizeof(m));
++	m.m.cmd = 5;
++	m.m.p1 = APR_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < 4; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = gl.next_intent++;
++	}
++	gl_tx(&m, (uint32_t)sizeof(struct gl_msg) + 8u * count, NULL, 0);
++}
++
++static bool
++apr_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < apr.ri_count; i++) {
++		if (!apr.ri[i].used && apr.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == apr.ri_count) {
++		gl_cmd(7, APR_LCID, len);
++		printf("VEUX APR: no free DSP intent for %u bytes: asked for one\n", len);
++		return false;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, APR_LCID, apr.ri[i].id }, len, 0 };
++	apr.ri[i].used = true;
++	return gl_tx(&h, sizeof(h), data, len);
++}
++
++/* An APR command to the ADSP (domain 4) from APPS (domain 5): a sequenced command, 20-byte header, then the payload. */
++static bool
++apr_cmd(uint8_t svc, uint16_t dest_port, uint32_t opcode, const void *payload, uint32_t plen)
++{
++	uint8_t pkt[APR_HDR_SIZE + 64];
++	if (plen > 64) {
++		return false;
++	}
++	uint16_t field = 0x0250u, size = (uint16_t)(APR_HDR_SIZE + plen), port0 = 0;
++	uint32_t token = ++apr.token;
++	bzero(pkt, sizeof(pkt));
++	memcpy(pkt + 0, &field, 2);
++	memcpy(pkt + 2, &size, 2);
++	pkt[4] = svc;           /* src svc */
++	pkt[5] = 5;             /* src domain: APPS */
++	memcpy(pkt + 6, &port0, 2);
++	pkt[8] = svc;           /* dest svc */
++	pkt[9] = 4;             /* dest domain: ADSP */
++	memcpy(pkt + 10, &dest_port, 2);
++	memcpy(pkt + 12, &token, 4);
++	memcpy(pkt + 16, &opcode, 4);
++	if (plen) {
++		memcpy(pkt + APR_HDR_SIZE, payload, plen);
++	}
++	bool ok = apr_send(pkt, APR_HDR_SIZE + plen);
++	printf("VEUX APR: -> svc %u opcode %#x token %u (%u bytes): %s\n", svc, opcode, token, APR_HDR_SIZE + plen,
++	    ok ? "sent" : "NOT sent");
++	return ok;
++}
++
++/* the first questions, once the channel is open and the DSP has given us a buffer */
++static void
++apr_maybe_ask(void)
++{
++	if (apr.asked || !apr.open_acked || !apr.remote_open || apr.ri_count == 0) {
++		return;
++	}
++	apr.asked = true;
++	(void)apr_cmd(3, 0, 0x0001290Cu, NULL, 0);     /* CORE: AVCS_CMD_ADSP_EVENT_GET_STATE */
++}
++
++static void
++apr_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < APR_HDR_SIZE) {
++		printf("VEUX APR: <- %u bytes, too short\n", len);
++		return;
++	}
++	uint32_t token, opcode, a0 = 0, a1 = 0;
++	memcpy(&token, p + 12, 4);
++	memcpy(&opcode, p + 16, 4);
++	if (len >= APR_HDR_SIZE + 4) {
++		memcpy(&a0, p + APR_HDR_SIZE, 4);
++	}
++	if (len >= APR_HDR_SIZE + 8) {
++		memcpy(&a1, p + APR_HDR_SIZE + 4, 4);
++	}
++	if (apr.replies++ < 32) {
++		printf("VEUX APR: <- svc %u port %u opcode %#x token %u, %u bytes: %#x %#x\n", p[4], (unsigned)(p[6] | (p[7] << 8)),
++		    opcode, token, len, a0, a1);
++	}
++	if (opcode == 0x0001290Du) {            /* AVCS_CMDRSP_ADSP_EVENT_GET_STATE {state} */
++		printf("VEUX APR: the audio DSP says it is %s (state %u)\n", a0 == 1 ? "ready" : "not ready yet", a0);
++		if (a0 == 1) {
++			(void)apr_cmd(3, 0, 0x0001292Cu, NULL, 0);     /* AVCS_CMD_GET_FWK_VERSION */
++		}
++	} else if (opcode == 0x0001292Du) {     /* AVCS_CMDRSP_GET_FWK_VERSION {build major, minor, ...} */
++		printf("VEUX APR: the audio DSP's framework: version %u.%u: the APR path works\n", a0, a1);
++	}
++}
++
++static bool
++gl_rx_one(void)
++{
++	struct gl_msg m;
++	uint32_t avail = gl_rx_avail(), n;
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	gl_rx_peek(0, &m, sizeof(m));
++	gl.rx_msgs++;
++	switch (m.cmd) {
++	case 0:	/* VERSION */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: VERSION %u features %#x\n", gl.label, gl.ms, m.p1, m.p2);
++		if (m.p1 != 0) {
++			gl.features &= m.p2;
++			gl_cmd(1, 1, gl.features);
++		}
++		break;
++	case 1:	/* VERSION_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: VERSION_ACK %u features %#x\n", gl.label, gl.ms, m.p1, m.p2);
++		if (m.p1 != 0 && m.p2 != gl.features) {
++			gl.features &= m.p2;
++			gl_cmd(0, 1, gl.features);
++		}
++		break;
++	case 2: {	/* OPEN */
++		char name[33];
++		bzero(name, sizeof(name));
++		n = (8u + (m.p2 & 0xffff) + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		gl_rx_peek(8, name, (m.p2 & 0xffff) < 32 ? (m.p2 & 0xffff) : 32);
++		gl_rx_advance(n);
++		printf("VEUX GLINK: %s: t=%u ms: remote OPEN \"%s\" rcid %u\n", gl.label, gl.ms, name, m.p1);
++		if (strcmp(name, "IPCRTR") == 0) {
++			gl.rcid = m.p1;
++			gl.remote_open = true;
++			gl_cmd(4, (uint16_t)gl.rcid, 0);
++			if (!gl.open_sent) {
++				gl_open();
++			}
++		} else if (strcmp(name, "apr_audio_svc") == 0 && apr_enabled()) {
++			apr.rcid = m.p1;
++			apr.remote_open = true;
++			gl_cmd(4, (uint16_t)apr.rcid, 0);
++			if (!apr.open_sent) {
++				struct { struct gl_msg m; char name[16]; } __attribute__((packed)) req = { { 2, APR_LCID, 14 },
++					"apr_audio_svc" };
++				gl_tx(&req, sizeof(req), NULL, 0);
++				apr.open_sent = true;
++			}
++			printf("VEUX APR: apr_audio_svc opened on our side (lcid %u, the DSP's %u)\n", APR_LCID, apr.rcid);
++		}
++		break;
++	}
++	case 4:	/* OPEN_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: OPEN_ACK lcid %u\n", gl.label, gl.ms, m.p1);
++		if (m.p1 == GL_LCID) {
++			gl.open_acked = true;
++		} else if (m.p1 == APR_LCID && apr_enabled()) {
++			apr.open_acked = true;
++			apr_intents(4, 4096);
++			apr_maybe_ask();
++		}
++		break;
++	case 3:	/* CLOSE */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: remote CLOSE rcid %u\n", gl.label, gl.ms, m.p1);
++		gl_cmd(11, m.p1, 0);
++		if (m.p1 == gl.rcid) {
++			gl.remote_open = false;
++		}
++		break;
++	case 5:	/* INTENT */
++		n = (8u + 8u * m.p2 + 7u) & ~7u;
++		if (m.p2 > 64 || avail < n) {
++			return false;
++		}
++		for (uint32_t i = 0; i < m.p2; i++) {
++			uint32_t pair[2];
++			gl_rx_peek(8 + 8 * i, pair, 8);
++			if (m.p1 == gl.rcid && gl.intents_logged < 48) {
++				gl.intents_logged++;     /* (step 21) every buffer the remote gives, for the first 48 */
++				printf("VEUX GLINK: %s: t=%u ms: remote intent %u bytes (id %u, %u free before)\n", gl.label, gl.ms,
++				    pair[0], pair[1], gl.ri_count);
++			}
++			if (m.p1 == gl.rcid && gl.ri_count < 64) {
++				gl.ri[gl.ri_count].size = pair[0];
++				gl.ri[gl.ri_count].id = pair[1];
++				gl.ri[gl.ri_count].used = false;
++				gl.ri_count++;
++			} else if (apr.remote_open && m.p1 == apr.rcid && apr.ri_count < 16 && apr_enabled()) {
++				apr.ri[apr.ri_count].size = pair[0];
++				apr.ri[apr.ri_count].id = pair[1];
++				apr.ri[apr.ri_count].used = false;
++				apr.ri_count++;
++			}
++		}
++		gl_rx_advance(n);
++		gl.intent_req_sent = false;
++		if (apr.remote_open && m.p1 == apr.rcid && apr_enabled()) {
++			apr_maybe_ask();
++		}
++		break;
++	case 6:		/* RX_DONE */
++	case 14:	/* RX_DONE_W_REUSE */
++		gl_rx_advance(8);
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			for (unsigned i = 0; i < apr.ri_count; i++) {
++				if (apr.ri[i].id == m.p2) {
++					if (m.cmd == 14) {
++						apr.ri[i].used = false;
++					} else {
++						apr.ri[i] = apr.ri[--apr.ri_count];
++					}
++					break;
++				}
++			}
++			break;
++		}
++		for (unsigned i = 0; i < gl.ri_count; i++) {
++			if (gl.ri[i].id == m.p2) {
++				if (m.cmd == 14) {
++					gl.ri[i].used = false;
++				} else {
++					gl.ri[i] = gl.ri[--gl.ri_count];
++				}
++				break;
++			}
++		}
++		break;
++	case 7:	/* RX_INTENT_REQ */
++		gl_rx_advance(8);
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			apr_intents(1, m.p2 > 4096 ? m.p2 : 4096);
++			gl_cmd(8, APR_LCID, 1);
++			break;
++		}
++		gl_intents(1, m.p2 > GL_INTENT_SIZE ? m.p2 : GL_INTENT_SIZE);
++		gl_cmd(8, GL_LCID, 1);
++		break;
++	case 8:	/* RX_INTENT_REQ_ACK */
++		gl_rx_advance(8);
++		if (gl.intent_reqs <= 24) {
++			printf("VEUX GLINK: %s: t=%u ms: intent request %s\n", gl.label, gl.ms, m.p2 ? "granted" : "REFUSED");
++		}
++		if (m.p2 == 0) {
++			gl.intent_req_sent = false;
++		}
++		break;
++	case 11:	/* CLOSE_ACK */
++	case 15:	/* SIGNALS */
++		gl_rx_advance(8);
++		break;
++	case 13:	/* READ_NOTIF */
++		gl_rx_advance(8);
++		ipcc_kick(gl.client, 0);
++		break;
++	case 9:		/* TX_DATA */
++	case 12: {	/* TX_DATA_CONT */
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		gl_rx_peek(8, hdr, 8);
++		if (hdr[0] > GL_INTENT_SIZE) {
++			printf("VEUX GLINK: %s: t=%u ms: chunk of %u bytes, RX stopped\n", gl.label, gl.ms, hdr[0]);
++			gl.rx = 0;
++			return false;
++		}
++		n = (16u + hdr[0] + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			if (m.cmd == 9) {
++				apr.asm_len = 0;
++			}
++			if (apr.asm_len + hdr[0] <= sizeof(apr.asm_buf)) {
++				gl_rx_peek(16, apr.asm_buf + apr.asm_len, hdr[0]);
++				apr.asm_len += hdr[0];
++			}
++			gl_rx_advance(n);
++			if (hdr[1] == 0) {
++				apr_rx(apr.asm_buf, apr.asm_len);
++				if (gl.features & 1) {
++					gl_cmd(14, APR_LCID, m.p2);
++				} else {
++					gl_cmd(6, APR_LCID, m.p2);
++					apr_intents(1, 4096);
++				}
++			}
++			break;
++		}
++		if (m.cmd == 9) {
++			gl.asm_len = 0;
++		}
++		if (gl.asm_len + hdr[0] <= sizeof(gl.asm_buf)) {
++			gl_rx_peek(16, gl.asm_buf + gl.asm_len, hdr[0]);
++			gl.asm_len += hdr[0];
++		}
++		gl_rx_advance(n);
++		if (hdr[1] == 0) {
++			if (m.p1 == gl.rcid) {
++				qrtr_rx(gl.asm_buf, gl.asm_len);
++			}
++			if (gl.features & 1) {
++				gl_cmd(14, GL_LCID, m.p2);
++			} else {
++				gl_cmd(6, GL_LCID, m.p2);
++				gl_intents(1, GL_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		printf("VEUX GLINK: %s: t=%u ms: unknown command %u (%#x %#x), RX stopped\n", gl.label, gl.ms, m.cmd, m.p1, m.p2);
++		gl.rx = 0;
++		return false;
++	}
++	return true;
++}
++
++
++/*
++ * Step 4: the sensors (Qualcomm SEE) through QMI service 0x190 (sns_client). Each QMI message
++ * carries one protobuf (sns_client.proto, sns_std.proto, sns_suid.proto as libssc uses them):
++ *   request 0x20: TLV 1 = sns_client_request_msg { suid 1, msg_id 2, susp_config 3, request 4 }
++ *   indication 0x21: TLV 1 = client id, TLV 2 = sns_client_event_msg { suid 1, events 2 { msg_id 1,
++ *   timestamp 2, payload 3 } }; 0x22 the same, "jumbo".
++ * First ask the SUID sensor (suid 0xabab..ab) for "accel" (msg 512 sns_suid_req, answer msg 768
++ * sns_suid_event), then send it msg 513 sns_std_sensor_config { sample_rate } and log its msg 1025
++ * sns_std_sensor_event { data (3 floats, m/s^2) }.
++ */
++#define SNS_OUR_PORT	0x4001u
++
++static struct {
++	uint16_t txn;
++	uint64_t accel_lo, accel_hi;
++	bool suid_sent, accel_found, config_sent;
++	uint32_t suid_next_ms;		/* next lookup round */
++	unsigned suid_rounds;
++	char ev_type[24];		/* data type of the suid event being read */
++	unsigned ev_suids;
++	unsigned events, logged;
++	uint32_t last_log_ms;
++	int32_t last[3];	/* m/s^2 * 1000 */
++} sns;
++
++static uint32_t
++pb_varint(uint8_t *b, uint64_t v)
++{
++	uint32_t n = 0;
++	do {
++		b[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0));
++		v >>= 7;
++	} while (v);
++	return n;
++}
++
++static uint32_t
++pb_key(uint8_t *b, uint32_t field, uint32_t wt)
++{
++	return pb_varint(b, (field << 3) | wt);
++}
++
++static uint32_t
++pb_bytes(uint8_t *b, uint32_t field, const void *d, uint32_t len)
++{
++	uint32_t n = pb_key(b, field, 2);
++	n += pb_varint(b + n, len);
++	memcpy(b + n, d, len);
++	return n + len;
++}
++
++static uint32_t
++pb_fixed64(uint8_t *b, uint32_t field, uint64_t v)
++{
++	uint32_t n = pb_key(b, field, 1);
++	memcpy(b + n, &v, 8);
++	return n + 8;
++}
++
++static uint32_t
++pb_fixed32(uint8_t *b, uint32_t field, uint32_t v)
++{
++	uint32_t n = pb_key(b, field, 5);
++	memcpy(b + n, &v, 4);
++	return n + 4;
++}
++
++/* Walk one protobuf message: call back per field. */
++typedef void (*pb_cb)(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx);
++
++static bool
++pb_walk(const uint8_t *b, uint32_t len, pb_cb cb, void *ctx)
++{
++	uint32_t i = 0;
++	while (i < len) {
++		uint64_t key = 0;
++		for (int sh = 0; i < len; sh += 7) {
++			key |= (uint64_t)(b[i] & 0x7f) << sh;
++			if (!(b[i++] & 0x80)) {
++				break;
++			}
++		}
++		uint32_t wt = key & 7, field = (uint32_t)(key >> 3);
++		uint64_t v = 0;
++		if (wt == 0) {
++			for (int sh = 0; i < len; sh += 7) {
++				v |= (uint64_t)(b[i] & 0x7f) << sh;
++				if (!(b[i++] & 0x80)) {
++					break;
++				}
++			}
++			cb(field, wt, v, NULL, 0, ctx);
++		} else if (wt == 1 || wt == 5) {
++			uint32_t w = wt == 1 ? 8 : 4;
++			if (i + w > len) {
++				return false;
++			}
++			memcpy(&v, b + i, w);
++			i += w;
++			cb(field, wt, v, NULL, 0, ctx);
++		} else if (wt == 2) {
++			uint64_t l = 0;
++			for (int sh = 0; i < len; sh += 7) {
++				l |= (uint64_t)(b[i] & 0x7f) << sh;
++				if (!(b[i++] & 0x80)) {
++					break;
++				}
++			}
++			if (l > len - i) {
++				return false;
++			}
++			cb(field, wt, 0, b + i, (uint32_t)l, ctx);
++			i += (uint32_t)l;
++		} else {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* sns_client_request_msg to suid (lo, hi). */
++static void
++sns_request(uint64_t lo, uint64_t hi, uint32_t msg_id, const uint8_t *payload, uint32_t plen)
++{
++	uint8_t suid[24], susp[8], req[96], msg[160], qmi[208];
++	uint32_t ns = pb_fixed64(suid, 1, lo);
++	ns += pb_fixed64(suid + ns, 2, hi);
++	uint32_t nsp = pb_key(susp, 1, 0);
++	nsp += pb_varint(susp + nsp, 1);	/* client_proc_type: APSS */
++	nsp += pb_key(susp + nsp, 2, 0);
++	nsp += pb_varint(susp + nsp, 1);	/* delivery_type: NO_WAKEUP */
++	if (plen > 64) {
++		return;
++	}
++	uint32_t nr = pb_bytes(req, 2, payload, plen);	/* sns_std_request.payload */
++	uint32_t nm = pb_bytes(msg, 1, suid, ns);
++	nm += pb_fixed32(msg + nm, 2, msg_id);
++	nm += pb_bytes(msg + nm, 3, susp, nsp);
++	nm += pb_bytes(msg + nm, 4, req, nr);
++	/* QMI: type 0 request, txn, msg 0x20, length; TLV 1 = the protobuf; TLV 0x10 = use_jumbo_report false */
++	/* QMI variable-length arrays carry their own 16-bit count inside the TLV (error 19 without it). */
++	uint32_t tl = 3 + 2 + nm + 3 + 1, q = 0;
++	qmi[q++] = 0;
++	sns.txn++;
++	memcpy(qmi + q, &sns.txn, 2); q += 2;
++	uint16_t id = 0x20, l16 = (uint16_t)tl, nm16 = (uint16_t)nm, one = 1;
++	memcpy(qmi + q, &id, 2); q += 2;
++	memcpy(qmi + q, &l16, 2); q += 2;
++	uint16_t tlv16 = (uint16_t)(nm + 2);
++	qmi[q++] = 0x01;
++	memcpy(qmi + q, &tlv16, 2); q += 2;
++	memcpy(qmi + q, &nm16, 2); q += 2;
++	memcpy(qmi + q, msg, nm); q += nm;
++	qmi[q++] = 0x10;
++	memcpy(qmi + q, &one, 2); q += 2;
++	qmi[q++] = 0;
++	bool ok = qrtr_send(1, SNS_OUR_PORT, sns_node, sns_port, qmi, q);
++	printf("VEUX SNS: t=%u ms: request msg %u to suid %#llx:%#llx (%u bytes) %s\n", gl.ms, msg_id, hi, lo, q,
++	    ok ? "sent" : "NOT sent");
++}
++
++struct sns_ev { uint32_t msg_id; const uint8_t *pl; uint32_t pl_len; };
++
++static void
++sns_suid_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)ctx;
++	if (field == 1 && wt == 1) {
++		sns.accel_lo = v;
++	} else if (field == 2 && wt == 1) {
++		sns.accel_hi = v;
++	}
++	(void)d; (void)len;
++}
++
++static void
++sns_suid_event_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)v; (void)ctx;
++	if (field == 1 && wt == 2) {
++		uint32_t n = len < sizeof(sns.ev_type) - 1 ? len : (uint32_t)sizeof(sns.ev_type) - 1;
++		memcpy(sns.ev_type, d, n);
++		sns.ev_type[n] = 0;
++	} else if (field == 2 && wt == 2) {
++		sns.ev_suids++;
++		if (strcmp(sns.ev_type, "accel") == 0 && !sns.accel_found) {
++			pb_walk(d, len, sns_suid_cb, NULL);
++			sns.accel_found = true;
++			printf("VEUX SNS: t=%u ms: accel suid %#llx:%#llx\n", gl.ms, sns.accel_hi, sns.accel_lo);
++		}
++	}
++}
++
++/* IEEE 754 single (bits) to thousandths, integers only: no floating point in the kernel. */
++static int32_t
++f32_milli(uint32_t u)
++{
++	int32_t e = (int32_t)((u >> 23) & 0xff) - 127;
++	uint64_t m = (u & 0x7fffffu) | 0x800000u;
++	if (((u >> 23) & 0xff) == 0 || e < -20) {
++		return 0;
++	}
++	if (e > 20) {
++		return (u >> 31) ? -2147483647 : 2147483647;
++	}
++	uint64_t milli = m * 1000u;
++	milli = e >= 23 ? milli << (e - 23) : milli >> (23 - e);
++	return (u >> 31) ? -(int32_t)milli : (int32_t)milli;
++}
++
++static void
++sns_data_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	int *k = ctx;
++	if (field == 1 && wt == 2) {	/* packed floats */
++		for (uint32_t i = 0; i + 4 <= len && *k < 3; i += 4, (*k)++) {
++			uint32_t u;
++			memcpy(&u, d + i, 4);
++			sns.last[*k] = f32_milli(u);
++		}
++	} else if (field == 1 && wt == 5 && *k < 3) {
++		sns.last[(*k)++] = f32_milli((uint32_t)v);
++	}
++}
++
++static void
++sns_event_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	struct sns_ev *e = ctx;
++	if (field == 1 && wt == 5) {
++		e->msg_id = (uint32_t)v;
++	} else if (field == 3 && wt == 2) {
++		e->pl = d;
++		e->pl_len = len;
++	}
++}
++
++static void
++sns_msg_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)v; (void)ctx;
++	if (field != 2 || wt != 2) {
++		return;
++	}
++	struct sns_ev e = { 0, NULL, 0 };
++	pb_walk(d, len, sns_event_cb, &e);
++	sns.events++;
++	if (e.msg_id == 768 && e.pl) {
++		sns.ev_type[0] = 0;
++		sns.ev_suids = 0;
++		pb_walk(e.pl, e.pl_len, sns_suid_event_cb, NULL);
++		/* Which sensors the ADSP's framework has (k57: "accel" answered with none at t=100 ms). */
++		printf("VEUX SNS: t=%u ms: suid event for \"%s\": %u sensor(s)\n", gl.ms, sns.ev_type, sns.ev_suids);
++	} else if (e.msg_id == 1025 && e.pl) {
++		int k = 0;
++		pb_walk(e.pl, e.pl_len, sns_data_cb, &k);
++		if (sns.logged < 5 || gl.ms - sns.last_log_ms >= 2000) {
++			sns.logged++;
++			sns.last_log_ms = gl.ms;
++			printf("VEUX SNS: t=%u ms: accel x %d y %d z %d (mm/s^2), %u events\n", gl.ms, sns.last[0], sns.last[1],
++			    sns.last[2], sns.events);
++		}
++	} else if (sns.events < 40) {
++		printf("VEUX SNS: t=%u ms: event msg %u, %u bytes\n", gl.ms, e.msg_id, e.pl_len);
++	}
++}
++
++static void
++sns_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7) {
++		return;
++	}
++	uint8_t type = p[0];
++	uint16_t id, tl;
++	memcpy(&id, p + 3, 2);
++	memcpy(&tl, p + 5, 2);
++	if (sns.events < 40 || type != 4) {
++		printf("VEUX SNS: t=%u ms: QMI type %u msg %#x, %u bytes\n", gl.ms, type, id, tl);
++	}
++	for (uint32_t i = 7; i + 3 <= len && i + 3 <= 7u + tl;) {
++		uint8_t t = p[i];
++		uint16_t l;
++		memcpy(&l, p + i + 1, 2);
++		const uint8_t *v = p + i + 3;
++		if (i + 3u + l > len) {
++			break;
++		}
++		if (type == 2 && t == 2 && l >= 4) {
++			uint16_t res, err;
++			memcpy(&res, v, 2);
++			memcpy(&err, v + 2, 2);
++			printf("VEUX SNS: t=%u ms: response result %u error %u\n", gl.ms, res, err);
++		} else if (type == 4 && t == 2 && (id == 0x21 || id == 0x22) && l >= 2) {
++			uint16_t n;
++			memcpy(&n, v, 2);
++			if (n <= l - 2) {
++				pb_walk(v + 2, n, sns_msg_cb, NULL);
++			}
++		}
++		i += 3u + l;
++	}
++}
++
++/* From the GLINK loop: drive the sensor client. */
++static void
++sns_poll(void)
++{
++	if (!sns_port || !gl_up()) {
++		return;
++	}
++	/*
++	 * SUID lookups, every 10 s for 2 minutes until the accelerometer is found. k57 (11/12/2026): one lookup at
++	 * t=100 ms got an event for "accel" with no sensor in it and nothing later, though register_updates asks for
++	 * one: the ADSP's sensor framework may still have been probing, or may be waiting for its registry (on Android
++	 * the sensors daemon gives it the files from /vendor/etc/sensors). The other types show what it has at all.
++	 */
++	if (!sns.accel_found && sns.suid_rounds < 13 && gl.ms >= 100 && (int32_t)(gl.ms - sns.suid_next_ms) >= 0) {
++		static const char *const types[] = { "accel", "gyro", "mag", "prox", "ambient_light", "pressure",
++			                             "sensor_temperature", "registry", "suid" };
++		for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
++			if (sns.suid_rounds > 0 && i > 0) {
++				break;	/* later rounds: the accelerometer only */
++			}
++			uint8_t pl[40];
++			uint32_t n = pb_bytes(pl, 1, types[i], (uint32_t)strlen(types[i]));	/* data_type */
++			n += pb_key(pl + n, 2, 0);
++			n += pb_varint(pl + n, 1);			/* register_updates */
++			n += pb_key(pl + n, 3, 0);
++			n += pb_varint(pl + n, 1);			/* default_only */
++			sns_request(0xababababababababull, 0xababababababababull, 512, pl, n);
++		}
++		sns.suid_sent = true;
++		sns.suid_rounds++;
++		sns.suid_next_ms = gl.ms + 10000;
++	}
++	if (sns.accel_found && !sns.config_sent) {
++		uint8_t pl[8];
++		uint32_t n = pb_fixed32(pl, 1, 0x41200000u);	/* sample_rate 10.0f */
++		sns_request(sns.accel_lo, sns.accel_hi, 513, pl, n);
++		sns.config_sent = true;
++	}
++}
++
++static bool
++gl_edge_start(void)
++{
++	gl.features = 1;	/* INTENT_REUSE */
++	gl.next_intent = 1;
++	gl.q_ver = 1;
++	gl.q_node = 0xffffffffu;
++	bool existed = smem_find(gl.part, GL_DESC, NULL) != 0;
++	gl.desc = smem_alloc(gl.part, GL_DESC, 32);
++	gl.tx = smem_alloc(gl.part, GL_FIFO_TX, GL_TX_SIZE);
++	if (!gl.desc || !gl.tx) {
++		printf("VEUX GLINK: %s: SMEM items not allocated (desc %#x tx %#x)\n", gl.label, gl.desc, gl.tx);
++		return false;
++	}
++	printf("VEUX GLINK: %s: descriptor %s at %#x, our TX FIFO at %#x\n", gl.label,
++	    existed ? "made by the remote" : "ours", gl.desc, gl.tx);
++	wr32(gl.desc + 8, 0);
++	wr32(gl.desc + 4, 0);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gl_cmd(0, 1, gl.features);
++	return true;
++}
++
++static void
++gl_edge_poll(void)
++{
++	if (!gl.rx && gl.rx_msgs == 0) {
++		uint32_t sz = 0;
++		gl.rx = smem_find(gl.part, GL_FIFO_RX, &sz);
++		if (gl.rx) {
++			gl.rx_len = sz;
++			printf("VEUX GLINK: %s: t=%u ms: remote TX FIFO, %u bytes\n", gl.label, gl.ms, sz);
++		}
++	}
++	for (int i = 0; i < 64 && gl.rx && gl_rx_one(); i++) {
++	}
++	if (gl_up() && !gl.intents_sent) {
++		gl_intents(GL_INTENTS, GL_INTENT_SIZE);
++		gl.intents_sent = true;
++		printf("VEUX GLINK: %s: t=%u ms: IPCRTR open both ways\n", gl.label, gl.ms);
++	}
++	if (gl_up() && !gl.q_hello_sent) {
++		uint32_t c[5] = { 2, 0, 0, 0, 0 };
++		if (qrtr_send(2, QRTR_PORT_CTRL, gl.q_node, QRTR_PORT_CTRL, c, sizeof(c))) {
++			gl.q_hello_sent = true;
++			printf("VEUX QRTR: %s: t=%u ms: sent HELLO to node %#x\n", gl.label, gl.ms, gl.q_node);
++		}
++	}
++	if (gl.q_hello_rx && glc == &gl_edges[0]) {
++		sns_poll();
++	}
++	if (gl.q_hello_rx && glc == &gl_edges[1]) {
++		ms_poll();
++	}
++	if (gl.ms == 2000 && !gl.open_sent && gl.rx) {
++		printf("VEUX GLINK: %s: t=%u ms: the remote did not open IPCRTR, opening it\n", gl.label, gl.ms);
++		gl_open();
++	}
++	if (gl.ms % 60000 == 59999) {
++		printf("VEUX GLINK: %s: after %u s: rx %u msgs, tx %u, IPCRTR %s, remote intents %u, waits %u; qrtr hello %u, %u services\n",
++		    gl.label, (gl.ms + 1) / 1000, gl.rx_msgs, gl.tx_msgs, gl_up() ? "UP" : "down", gl.ri_count, gl.drops,
++		    gl.q_hello_rx, gl.services);
++	}
++	gl.ms++;
++}
++
++/* One thread polls every edge, every millisecond (for good: the modem's services live on it). */
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++static void
++gl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (unsigned t = 0;; t++) {
++		for (int e = 0; e < 2; e++) {
++			glc = &gl_edges[e];
++			if (gl.state == 1) {
++				gl.state = gl_edge_start() ? 2 : 0;
++			}
++			if (gl.state == 2) {
++				gl_edge_poll();
++			}
++		}
++		IOSleep(1);
++	}
++}
++
++static void
++veux_glink_add(int edge, const char *label, uint32_t part, uint16_t client)
++{
++	static bool started;
++	struct gl_edge *g = &gl_edges[edge];
++	bzero(g, sizeof(*g));
++	g->label = label;
++	g->part = part;
++	g->client = client;
++	__asm__ volatile("dmb ish" ::: "memory");
++	g->state = 1;
++	if (!started) {
++		started = true;
++		thread_t th;
++		if (kernel_thread_start(gl_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
